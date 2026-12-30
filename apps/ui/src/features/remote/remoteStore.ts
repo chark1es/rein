@@ -73,6 +73,7 @@ import {
 } from "@/lib/platform/sessionState";
 import { listenOnShell } from "@/lib/platform/tauri";
 import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
+import { clearSearchHistory } from "@/lib/searchHistory";
 import { forgetSpareBytes } from "@/lib/spareBytes";
 import {
   bringMachineToFront,
@@ -87,6 +88,8 @@ import {
   restartConnection,
 } from "@/lib/store/appStore";
 import {
+  type AskedAccount,
+  askedAccount,
   forgetRemovedMachines,
   forgetSavedTarget,
   forgetSavedThreads,
@@ -1242,7 +1245,7 @@ export async function refresh(): Promise<boolean> {
     const fresh = machineReadIsFresh(read);
     if (fresh) {
       noteMachines(machines);
-      forgetGoneMachines(machines, linked);
+      forgetGoneMachines(machines, linked, read.account);
       refreshActiveAddresses(machines);
       followTrustedKey(client, machines, me.devices);
     }
@@ -1359,11 +1362,14 @@ type MachineRead = {
   switchChanges: number;
   presencePushes: number;
   namePushes: number;
+  /** Whose computers it asks for, by what this device keeps for them. */
+  account: AskedAccount | null;
 };
 
 function startMachineRead(): MachineRead {
   machineReadsStarted += 1;
-  return { seq: machineReadsStarted, switchChanges, presencePushes, namePushes };
+  const account = askedAccount();
+  return { seq: machineReadsStarted, switchChanges, presencePushes, namePushes, account };
 }
 
 /**
@@ -1493,9 +1499,16 @@ function machineReadIsFresh(read: MachineRead): boolean {
  * (ADR-094). Only a complete answer prunes: without the linked list a
  * machine this device reaches through a link could look removed.
  */
-function forgetGoneMachines(machines: MachineSummary[], linked: LinkedMachines | null): void {
+function forgetGoneMachines(
+  machines: MachineSummary[],
+  linked: LinkedMachines | null,
+  asked: AskedAccount | null,
+): void {
   if (linked === null || !linked.supported) return;
-  forgetRemovedMachines([...machines, ...linked.machines].map((machine) => machine.id));
+  forgetRemovedMachines(
+    [...machines, ...linked.machines].map((machine) => machine.id),
+    asked,
+  );
 }
 
 /**
@@ -1550,8 +1563,8 @@ function patchHostSwitch(machineId: string, hostId: string, enabled: boolean): v
 
 /**
  * Leaves the active machine when its main host is switched off, from here or
- * from another device. This is the same clean disconnect as Disconnect, and it
- * also keeps a saved choice from reconnecting to it on the next start.
+ * from another device. It only disconnects, which also keeps a saved choice
+ * from reconnecting to it on the next start; nothing is forgotten.
  *
  * Only a switch Connect confirmed counts. While this device's own change to
  * the main host is still in flight the session stays, so a refused change
@@ -1573,7 +1586,13 @@ function leaveMachine(machineId: string, name: string): void {
   if (mockFixtures) {
     patch({ activeMachineId: null });
   } else {
-    forgetMachine();
+    // Off is not removed: this tab lets go of it, and everything kept of it
+    // stays, for when it is switched on again.
+    releaseMachine(machineKeyFor(machineId));
+    if (readActiveRemote()?.machineId === machineId) clearActiveRemote();
+    if (getRemoteState().activeMachineId === machineId) {
+      patch({ active: null, activeMachineId: null });
+    }
   }
   pushToast({
     variant: "info",
@@ -1613,7 +1632,7 @@ export async function refreshMachines(): Promise<boolean> {
     // says more; this answer would only take it back.
     if (!machineReadIsFresh(read)) return true;
     noteMachines(machines);
-    forgetGoneMachines(machines, linked);
+    forgetGoneMachines(machines, linked, read.account);
     refreshActiveAddresses(machines);
     patch({
       ...machinesPatch(machines, linked, read),
@@ -2172,6 +2191,8 @@ function endLocalSession(): void {
   void forgetSavedThreads();
   // Drafts keep their references, but forget the file bytes.
   forgetSpareBytes();
+  // What was searched for names threads of this account (ADR-321).
+  clearSearchHistory();
   forgetMachineSessions(knownMachineIds());
   clearTicketMachines();
   claimedMachines.clear();
@@ -2683,8 +2704,10 @@ export async function activateMachine(machineId: string): Promise<boolean> {
  * computer comes to the front. It stays on the account and on every other
  * device; Settings → Hosts offers to add it back.
  */
-export function forgetMachine(): void {
-  const machineId = readActiveRemote()?.machineId;
+export function forgetMachine(
+  /** The one the person was shown: another tab may use another one. */
+  machineId = getRemoteState().activeMachineId ?? readActiveRemote()?.machineId,
+): void {
   if (!machineId) {
     clearActiveRemote();
     patch({ active: null, activeMachineId: null });

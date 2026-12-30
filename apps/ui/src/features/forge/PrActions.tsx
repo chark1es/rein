@@ -49,6 +49,32 @@ export function BlockReasons({
   );
 }
 
+/** That not every review could be read, what follows from it, and reading them again. */
+export function PartialReviews({
+  id,
+  className = "q-pr-why",
+  words,
+  reading,
+  retry,
+}: {
+  id?: string;
+  className?: string;
+  /** `held` beside what waits for it, `unknown` beside the reviews. */
+  words: "held" | "unknown";
+  reading: boolean;
+  retry: () => void;
+}) {
+  const { t } = useTranslation(["pullRequests", "common"]);
+  return (
+    <p id={id} className={className} role="status">
+      {t(`reviewsPartial.${words}`)}{" "}
+      <ActButton className="q-link" busy={reading} onClick={retry}>
+        {t("common:retry")}
+      </ActButton>
+    </p>
+  );
+}
+
 /**
  * Merge, mark ready, close and reopen, at the top of the side column.
  *
@@ -62,6 +88,7 @@ export function PrActionsPanel({
   checks,
   error,
   settling = false,
+  reviews = null,
   moved,
   doubt,
   acting,
@@ -76,6 +103,8 @@ export function PrActionsPanel({
   error: string | null;
   /** The page is on its way to newer commits: the buttons stay, and wait. */
   settling?: boolean;
+  /** Not every review could be read, so a merge waits until this has. */
+  reviews?: { reading: boolean; retry: () => void } | null;
   /** The pull request has commits this page does not show. */
   moved: boolean;
   /** An action may have changed the pull request, and it was not read since. */
@@ -87,6 +116,7 @@ export function PrActionsPanel({
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
   const why = useId();
+  const whyReviews = useId();
   const [picked, setPicked] = useState<ForgeMergeMethod | null>(null);
   const block = actions ? mergeBlock(actions, checks) : null;
   const method =
@@ -99,7 +129,7 @@ export function PrActionsPanel({
   const step = useTwoStep<"merge" | "close">(
     JSON.stringify([
       [pr.head_sha, pr.state, pr.base_branch, moved, doubt],
-      [actions !== null, method, block, closeIsFinal],
+      [actions !== null, method, block, closeIsFinal, reviews !== null],
       [settling, acting, error !== null],
     ]),
   );
@@ -185,8 +215,9 @@ export function PrActionsPanel({
             <ActButton
               className="q-btn primary"
               busy={acting === "merge"}
-              disabled={busy || block !== null || !method}
+              disabled={busy || block !== null || reviews !== null || !method}
               {...step.button("merge", () => method && onAct({ type: "merge", method }))}
+              {...(reviews ? { "aria-describedby": whyReviews } : {})}
               {...(block === null ? {} : { "aria-describedby": why })}
             >
               <SwapLabel
@@ -205,6 +236,7 @@ export function PrActionsPanel({
               ? t(`actions.confirm.${method}`, { number: pr.number, base: pr.base_branch })
               : null}
           </TwoStepNote>
+          {reviews ? <PartialReviews id={whyReviews} words="held" {...reviews} /> : null}
         </>
       ) : null}
       <div className="q-pr-act-row">

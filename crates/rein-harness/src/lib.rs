@@ -395,6 +395,11 @@ pub enum HarnessEvent {
         /// Harness-native session id used for `--resume`/`--conversation`.
         session_id: String,
     },
+    /// The live root conversation changed without starting another process.
+    SessionChanged {
+        /// The new native resume id. No startup actions are due.
+        session_id: String,
+    },
     /// A chunk of assistant text.
     TextDelta {
         /// Text to append to the current item.
@@ -1772,6 +1777,16 @@ pub trait Harness: Send + Sync {
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
         self.start_session(spec).await
     }
+}
+
+/// Native ids accepted from a running Claude or Pi session. They become
+/// command arguments on restart, never paths, prefixes or options.
+fn native_session_id(id: &str) -> bool {
+    id.len() <= 256
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 #[cfg(test)]

@@ -2567,6 +2567,39 @@ describe("acting only on what was read", () => {
     await waitFor(() => expect(sent("forge_act_on_pr")).toMatchObject([{ head_sha: "def456" }]));
   });
 
+  it("holds a merge until every review was read, says why, and reads them again", async () => {
+    let partial = true;
+    const answer = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      const body = await answer(request);
+      if (body.type === "forge_prs") {
+        for (const pr of body.prs) Object.assign(pr, { review: "approved" });
+        if (partial) for (const pr of body.prs) pr.reviews_incomplete = true;
+      }
+      if (body.type === "forge_pr" && partial) body.pr.summary.reviews_incomplete = true;
+      return body;
+    });
+    render(<PullRequestsPage />);
+    const row = await screen.findByRole("button", { name: /Fix the widget/ });
+    expect(row.querySelector(".q-pr-review")?.textContent).toBe("Review unknown");
+    fireEvent.click(row);
+    await screen.findByText(/1 commit ·/);
+
+    // What needs no approval goes on.
+    await usable("Approve");
+    await usable("Close");
+    expect(button("Squash and merge").disabled).toBe(true);
+    expect(screen.getByText(/cannot tell whether an approval still stands/)).toBeTruthy();
+    expect(screen.getByText(/The verdict is unknown/)).toBeTruthy();
+    expect(screen.queryByText("No reviews yet.")).toBeNull();
+
+    partial = false;
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0] as HTMLElement);
+    await usable("Squash and merge");
+    expect(screen.queryByText(/The verdict is unknown/)).toBeNull();
+    expect(sent("forge_act_on_pr")).toHaveLength(0);
+  });
+
   it("does not take a remembered diff onto another base, not even when its read fails", async () => {
     await openPr();
     tab(/Files/);

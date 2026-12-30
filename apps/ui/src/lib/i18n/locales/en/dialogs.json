@@ -213,7 +213,15 @@
     "noneChosen": "Choose at least one file to commit.",
     "unchosen": "These files cannot be committed without {{path}}: a new file, or a folder, has taken an old file's place there. Check every file, or turn off Include unstaged changes and check every staged file.",
     "takesWhole_one": "{{count, number}} chosen file is partly staged. A commit of chosen files takes all its changes.",
-    "takesWhole_other": "{{count, number}} chosen files are partly staged. A commit of chosen files takes all their changes."
+    "takesWhole_other": "{{count, number}} chosen files are partly staged. A commit of chosen files takes all their changes.",
+    "pushedUnread": "What changed since then could not be read yet; rein asks again.",
+    "unread": "Pushed. This is from before the push: the status after it could not be read yet.",
+    "lookAgain": "Look again",
+    "moved": {
+      "branch": "This workspace is on another branch now than the one shown here. Look again before you go on.",
+      "commit": "This branch has another latest commit now than the one shown here. Look again before you go on.",
+      "remote": "A push would go somewhere else now than shown here. Look again before you go on."
+    }
   },
   "pullRequest": {
     "title": "Create pull request",
@@ -279,7 +287,8 @@
       "noCommits": "No commits to push yet.",
       "upToDate": "Up to date: nothing to commit or push.",
       "ambiguousRemote": "Several remotes and none is origin. Set this branch's upstream first, and the push will use it.",
-      "forgeLoading": "Checking the forge…"
+      "forgeLoading": "Checking the forge…",
+      "unread": "Pushed. The status after it could not be read yet; rein asks again."
     },
     "menu": {
       "commit": "Commit…",
@@ -308,7 +317,8 @@
       "noCommits": "No commits for a pull request yet.",
       "noCommitsAhead": "No commits ahead of {{base}} yet.",
       "ambiguousRemote": "Several remotes and none is origin; set this branch's upstream first.",
-      "forgeElsewhere": "This branch pushes to {{remote}}, which is not a supported forge remote."
+      "forgeElsewhere": "This branch pushes to {{remote}}, which is not a supported forge remote.",
+      "unread": "The status after the push could not be read yet."
     },
     "failed": {
       "commit": "Commit failed",
@@ -343,6 +353,12 @@
       "details": "“{{thread}}” needs a pull request title to go on.",
       "untitled": "New thread",
       "open": "Open thread"
+    },
+    "refused": {
+      "branch": "This workspace is on {{now}} now, not on {{before}}, so rein stopped.",
+      "detached": "This workspace has no branch checked out now, not {{before}}, so rein stopped.",
+      "commit": "{{branch}} has another latest commit now than when you looked, so rein stopped.",
+      "remote": "A push from {{branch}} would go somewhere else now than when you looked, so rein stopped."
     }
   },
   "guest": {

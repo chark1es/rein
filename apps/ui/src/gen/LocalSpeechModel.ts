@@ -40,6 +40,10 @@ size_bytes: number,
  */
 download_bytes: number, 
 /**
+ * Bytes saved for a retry, omitted when there are none.
+ */
+partial_bytes?: number, 
+/**
  * Whether it can be used now.
  */
 state: LocalSpeechModelState, };

@@ -45,7 +45,14 @@ import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
 import type { Press } from "../reads";
 import { ActButton } from "../SwapLabel";
-import { asksFirst, autoMerge, defaultMethod, type PrPrimary, prActionPlan } from "./plan";
+import {
+  asksFirst,
+  autoMerge,
+  defaultMethod,
+  NEEDS_REVIEWS,
+  type PrPrimary,
+  prActionPlan,
+} from "./plan";
 import { usePrLifecycle } from "./usePrLifecycle";
 
 /** An action waiting for the person's answer, with the commit they decided from. */
@@ -65,6 +72,7 @@ export function PrActions({
   about = "",
   elsewhere,
   held = false,
+  partialReviews = false,
   press,
   end,
   onChanged,
@@ -82,6 +90,8 @@ export function PrActions({
   elsewhere?: ReadonlySet<ForgePrActionKind>;
   /** Nothing may be done now: something else is on its way, or the state is not known. */
   held?: boolean;
+  /** Not every review could be read: what merges waits, and says why. */
+  partialReviews?: boolean;
   /**
    * Asked when an action is sent: what it goes through, having claimed the pull
    * request for it. Null while it may not be done, or another one is on its way.
@@ -124,12 +134,14 @@ export function PrActions({
   }, [movedTo, onHeadMoved]);
 
   const locked = busy !== null || moved || held || !current;
+  const waits = (action: ForgePrActionKind) => partialReviews && NEEDS_REVIEWS.has(action);
   // Whatever holds the buttons takes an open question back, too. It is asked
   // again from the buttons, about what is on screen by then.
-  const lock = useLatest({ locked, shown });
+  const lock = useLatest({ locked, shown, waits });
+  const taken = locked || (asked !== null && waits(asked.action.type));
   useEffect(() => {
-    if (locked) setAsking(false);
-  }, [locked]);
+    if (taken) setAsking(false);
+  }, [taken]);
 
   if (error !== null) {
     return (
@@ -148,12 +160,13 @@ export function PrActions({
 
   const perform = async ({ action, head }: Asked) => {
     const now = lock.current;
-    const held = now.locked || (now.shown !== null && now.shown !== head);
+    const waiting = now.waits(action.type);
+    const held = now.locked || waiting || (now.shown !== null && now.shown !== head);
     const go = held ? null : press(action.type);
     if (!go) {
       pushToast({
         title: t("lifecycle.failed"),
-        description: t("notReadYet"),
+        description: t(waiting ? "reviewsPartial.held" : "notReadYet"),
         variant: "error",
       });
       return;
@@ -226,6 +239,7 @@ export function PrActions({
           method={method}
           busy={busy}
           locked={locked}
+          waits={waits(primary.kind === "blocked" ? "merge" : primary.kind)}
           onPick={setPicked}
           onStart={start}
         />
@@ -249,7 +263,8 @@ export function PrActions({
                     icon={ICONS[item.action.type]}
                     destructive={item.action.type === "delete_branch"}
                     // The menu's button keeps the focus while an action runs.
-                    disabled={locked}
+                    disabled={locked || waits(item.action.type)}
+                    description={waits(item.action.type) ? t("reviewsPartial.held") : null}
                     onSelect={() => start(item.action)}
                   >
                     {label(item.action)}
@@ -262,7 +277,7 @@ export function PrActions({
       ) : null}
       {asked ? (
         <ActionQuestion
-          open={asking && !locked}
+          open={asking && !taken}
           asked={asked}
           summary={summary}
           lifecycle={lifecycle}
@@ -314,6 +329,7 @@ function PrimaryControl({
   method,
   busy,
   locked,
+  waits,
   onPick,
   onStart,
 }: {
@@ -321,6 +337,8 @@ function PrimaryControl({
   method: ForgeLifecycleMergeMethod | null;
   busy: ForgePrActionKind | null;
   locked: boolean;
+  /** It merges, and not every review could be read. */
+  waits: boolean;
   onPick: (method: ForgeLifecycleMergeMethod) => void;
   onStart: (action: ForgePrLifecycleAction) => void;
 }) {
@@ -332,13 +350,24 @@ function PrimaryControl({
       idle
     );
 
-  if (primary.kind === "blocked") {
+  if (primary.kind === "blocked" || waits) {
+    const words =
+      primary.kind === "enable_auto_merge" || primary.kind === "join_merge_queue"
+        ? t(`lifecycle.${primary.kind}`)
+        : t(`lifecycle.method.${(primary.kind === "merge" && method) || "merge"}`);
     // Focusable, so the reason reaches a keyboard and a screen reader too.
     return (
-      <Tip label={t(`lifecycle.blocked.${primary.reason}`)} type="description">
+      <Tip
+        label={
+          waits || primary.kind !== "blocked"
+            ? t("reviewsPartial.held")
+            : t(`lifecycle.blocked.${primary.reason}`)
+        }
+        type="description"
+      >
         <button type="button" className="q-btn secondary q-pr-blocked" aria-disabled="true">
           <GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {t("lifecycle.method.merge")}
+          {words}
         </button>
       </Tip>
     );

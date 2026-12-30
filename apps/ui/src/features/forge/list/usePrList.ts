@@ -142,13 +142,15 @@ export function usePrList({
     const replaced = () => own !== read.current || from.era !== asked.current.live().era;
     const depth = shown.current.of === key ? Math.max(1, shown.current.pages) : 1;
     setPending("list");
+    // Every page of one computer: another can be in front before the next is asked for.
+    const reader = api();
     void (async () => {
       let prs: ForgePrSummary[] = [];
       let pages = 0;
       let hasMore = true;
       try {
         while (hasMore && pages < depth) {
-          const page = await api().listPrs(target, filterFor(list, branch), pages + 1, accountId);
+          const page = await reader.listPrs(target, filterFor(list, branch), pages + 1, accountId);
           if (replaced()) return;
           pages += 1;
           prs = withPage(prs, page.prs);

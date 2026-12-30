@@ -2865,6 +2865,63 @@ describe("a change that is no longer about what is on screen", () => {
     // The words are still there.
     expect(screen.getByLabelText<HTMLTextAreaElement>("New comment").value).toBe("Here");
   });
+
+  describe("asks one computer for every page, whichever is in front by the next", () => {
+    /** Another computer comes to the front as `first` answers; the page has not drawn that yet. */
+    function switchAfter(first: (request: ClientRequest) => boolean, refuse = false) {
+      const other = vi.fn(mock.defaultRequest);
+      mock.request.mockClear();
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        if (refuse && request.type === "forge_update_issue") {
+          throw new ReinRequestError(protoError("conflict", "Somebody changed the title."));
+        }
+        const answer = await mock.defaultRequest(request);
+        if (first(request)) mock.inUse.client = { ...mock.client, request: other };
+        return answer;
+      });
+      const field = screen.getByLabelText("Issue title");
+      fireEvent.change(field, { target: { value: "Mine" } });
+      fireEvent.blur(field);
+      return other;
+    }
+
+    it("for an issue's comments", async () => {
+      resetTracker({ commentsCursor: "2" });
+      await openIssue();
+      fireEvent.click(await screen.findByRole("button", { name: "Load more comments" }));
+      await screen.findByText("Also on Linux.");
+      const other = switchAfter(
+        (request) => request.type === "forge_list_issue_comments" && request.cursor === null,
+        true,
+      );
+      await waitFor(() =>
+        expect(
+          requestsOfType("forge_list_issue_comments").map(
+            (value) => value.type === "forge_list_issue_comments" && value.cursor,
+          ),
+        ).toEqual([null, "2"]),
+      );
+      expect(other).not.toHaveBeenCalled();
+    });
+
+    it("for the list", async () => {
+      resetTracker({ hasMore: { widget: true } });
+      await openIssue();
+      fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+      await screen.findByText("Stale page row");
+      const other = switchAfter(
+        (request) => request.type === "forge_list_issues" && request.page === 1,
+      );
+      await waitFor(() =>
+        expect(
+          requestsOfType("forge_list_issues").map(
+            (value) => value.type === "forge_list_issues" && value.page,
+          ),
+        ).toEqual([1, 2]),
+      );
+      expect(other).not.toHaveBeenCalled();
+    });
+  });
 });
 
 describe("a second visit", () => {

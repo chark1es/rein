@@ -45,6 +45,10 @@ pub struct LocalSpeechModel {
     /// missing. Zero when ready.
     #[ts(type = "number")]
     pub download_bytes: u64,
+    /// Bytes saved for a retry, omitted when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub partial_bytes: Option<u64>,
     /// Whether it can be used now.
     pub state: LocalSpeechModelState,
 }
@@ -81,6 +85,10 @@ pub struct LocalSpeechView {
     /// The model dictation uses. `None` leaves dictation to the text
     /// generator in [`crate::DictationSettings`].
     pub selected: Option<String>,
+    /// Dictation is blocked because the saved choice could not be read.
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub choice_required: bool,
     /// The spoken language, for a model that takes one; `None` detects it.
     pub language: Option<String>,
     /// The download running now.
@@ -101,9 +109,14 @@ pub enum LocalSpeechRequest {
         /// The model to download.
         model_id: String,
     },
-    /// Stop the running download and delete what it fetched.
+    /// Stop the running download and keep its progress.
     CancelDownload,
-    /// Delete one model's files. It stops being used if it was picked.
+    /// Delete only an unfinished download, even if the model is now installed.
+    RemovePartial {
+        /// The unfinished download to delete.
+        model_id: String,
+    },
+    /// Delete one model's files without changing the dictation choice.
     Remove {
         /// The model to delete.
         model_id: String,
@@ -111,7 +124,8 @@ pub enum LocalSpeechRequest {
     /// Pick the model dictation uses.
     Configure {
         /// A model that is ready, or `None` to stop using one.
-        #[serde(default)]
+        // An incomplete request is not permission to send audio elsewhere.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
         model_id: Option<String>,
         /// The spoken language, or `None` to detect it.
         #[serde(default)]
@@ -126,6 +140,7 @@ impl LocalSpeechRequest {
             Self::Status => PairScope::View,
             Self::Download { .. }
             | Self::CancelDownload
+            | Self::RemovePartial { .. }
             | Self::Remove { .. }
             | Self::Configure { .. } => PairScope::Admin,
         }
@@ -137,6 +152,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changing_language_alone_cannot_opt_out_of_local_dictation() {
+        assert!(
+            serde_json::from_str::<LocalSpeechRequest>(r#"{"type":"configure","language":"ja"}"#)
+                .is_err()
+        );
+        assert!(matches!(
+            serde_json::from_str::<LocalSpeechRequest>(r#"{"type":"configure","model_id":null}"#),
+            Ok(LocalSpeechRequest::Configure { model_id: None, .. })
+        ));
+    }
+
+    #[test]
     fn reading_needs_view_and_every_change_needs_admin() {
         assert_eq!(LocalSpeechRequest::Status.required_scope(), PairScope::View);
         for change in [
@@ -144,6 +171,9 @@ mod tests {
                 model_id: "m".into(),
             },
             LocalSpeechRequest::CancelDownload,
+            LocalSpeechRequest::RemovePartial {
+                model_id: "m".into(),
+            },
             LocalSpeechRequest::Remove {
                 model_id: "m".into(),
             },

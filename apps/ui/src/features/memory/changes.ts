@@ -22,7 +22,9 @@ import type {
   ProtoError,
   ResponseBody,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
+import { getClient } from "@/lib/store/appStore";
 import {
   currentFilter,
   expectBody,
@@ -102,13 +104,18 @@ export async function applyProjectAction(
  * Every note of one project that can be moved, for "Move notes…": read page by
  * page to the end, so the dialog lists all of them and "all" means what it
  * shows. The list reads a project with its aliases; only its own notes move.
+ * All pages come from one computer, and none is asked for after `stopped`.
  */
-export async function loadProjectNotes(key: string): Promise<Memory[]> {
+export async function loadProjectNotes(
+  key: string,
+  stopped: () => boolean = () => false,
+  client: ReinClient = getClient(),
+): Promise<Memory[]> {
   const notes: Memory[] = [];
   let cursor: string | null = null;
   do {
     const body: Extract<ResponseBody, { type: "memory_page" }> = expectBody(
-      await sendMemoryRequest({
+      await sendMemoryTo(client, {
         type: "list",
         filter: {
           scopes: [],
@@ -127,7 +134,7 @@ export async function loadProjectNotes(key: string): Promise<Memory[]> {
     );
     notes.push(...body.page.memories.filter((memory) => memory.scope.id === key));
     cursor = body.page.next_cursor;
-  } while (cursor);
+  } while (cursor && !stopped());
   return notes;
 }
 

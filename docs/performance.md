@@ -71,7 +71,10 @@ otherwise load it lazily (see below).
   workspace searches wait for earlier saves in the same folder tree. Saves
   in separate workspaces can proceed independently. Older history arrives in pages
   even on the same computer. A folder can appear before Git reports which
-  entries changed (ADR-301).
+  entries changed (ADR-301). The Files tab keeps the badge's place in every
+  row, takes late badges only for the latest listing of their folder, and
+  leaves the earlier ones up to 3 s while a folder is read again, so they do
+  not blink.
 - **Independent reads can overlap.** Git reads the index and working tree
   alongside branch information. A commit diff reads both blobs from one
   bounded stream and checks missing paths against the pinned tree. GitHub
@@ -242,7 +245,7 @@ otherwise load it lazily (see below).
     a deploy renamed it while the window was open), the page reloads once
     (`lib/platform/staleChunks.ts`); after that the screen says it did not load and offers Retry,
     and the rest of the app keeps working. Code fetched ahead of need never reloads the page: only
-    a screen somebody opened does.
+    a screen somebody opened does, and not while a field holds words that are saved nowhere.
   - If the web app's own script, or one it needs to start, does not arrive, `public/theme-boot.js`
     loads the page again, once per build in a tab, and then says so with **Retry**.
 - **Memory is bounded.** The logs of the 16 most recently opened threads stay in memory and follow

@@ -20,7 +20,13 @@ import {
   PHONE_IMAGE_LIMITS,
   type SavedImage,
 } from "./imageCache";
-import { dropWorkOrigins, forgetAllWork, forgetWorkOf, startKeptWork } from "./keptWork";
+import {
+  dropWorkOrigins,
+  forgetAllWork,
+  forgetWorkOf,
+  startKeptWork,
+  workAccount,
+} from "./keptWork";
 import { ThreadCache } from "./threadCache";
 
 /** The store; `undefined` until first asked for, `null` where there is none. */
@@ -257,21 +263,41 @@ export async function forgetSavedHost(hostKey: string): Promise<void> {
 }
 
 /**
+ * The account this device is signed in to when a question goes out to it. What
+ * it answers is about that account's computers only, and may come after a
+ * sign-out, and a sign-in as somebody else, made in another tab.
+ */
+export type AskedAccount = { mark: string | null; threads: Pass | null; work: Pass };
+
+/** Null when another tab signed this device out: nothing it is told counts here any more. */
+export function askedAccount(): AskedAccount | null {
+  if (signedOutElsewhere()) return null;
+  return { mark: knownMark, threads: savedThreads()?.account() ?? null, work: workAccount() };
+}
+
+/**
  * Forgets saved threads of rein-connect machines no longer in the account,
  * after a complete machine list: a removed computer takes its threads with it.
+ * Only while the account is the one the list was `asked` of. Each database is
+ * asked again inside its own transaction.
  */
-export function forgetRemovedMachines(machineIds: Iterable<string>): void {
+export function forgetRemovedMachines(
+  machineIds: Iterable<string>,
+  asked: AskedAccount | null = askedAccount(),
+): void {
+  const isSameAccount = () => asked !== null && !signedOutElsewhere() && knownMark === asked.mark;
+  if (asked === null || !isSameAccount()) return;
   const keep = new Set(machineIds);
   const gone = (target: string) =>
     target.startsWith("machine:") && !keep.has(target.slice("machine:".length));
   // The account's answer, not the person's: what they wrote and did not send is
   // kept, and offered under the name of the computer that left.
   noteLeft(gone);
-  void dropWorkOrigins(gone).then((left) => {
-    if (left.length > 0) noteLeft(gone, left);
+  void dropWorkOrigins(gone, asked.work).then((left) => {
+    if (left.length > 0 && isSameAccount()) noteLeft(gone, left);
   });
   tellThreadsForgotten(gone);
   void savedThreads()
-    ?.keepMachines(keep)
+    ?.keepMachines(keep, asked.threads ?? undefined)
     .catch(() => undefined);
 }

@@ -79,14 +79,34 @@ export type Stored = {
 };
 type WorkRow = CacheRow & Stored;
 
-const work = (rows: readonly CacheRow[]) => rows.filter((row) => !isGeneration(row)) as IndexRow[];
+/**
+ * Beside the work: what came from this computer was dropped, and nothing of the
+ * kind is stored again until a hello says that the computer accepts this device.
+ * A write that waited meanwhile finds it in its own transaction.
+ */
+const DROPPED = "origins dropped\n";
+const droppedKey = (target: string): string => `${DROPPED}${target}`;
+
+/**
+ * Beside the work too: which window sends a waiting reply by itself
+ * ({@link claimReply}). It says no more than the reply's id.
+ */
+const CLAIMED = "reply claimed\n";
+type ReplyClaim = CacheRow & { takenBy: string; updatedAt: number };
+
+const work = (rows: readonly CacheRow[]) =>
+  rows.filter(
+    (row) => !isGeneration(row) && !row.key.startsWith(DROPPED) && !row.key.startsWith(CLAIMED),
+  ) as IndexRow[];
+const claims = (rows: readonly CacheRow[]) =>
+  rows.filter((row) => row.key.startsWith(CLAIMED)) as ReplyClaim[];
 
 const bothRows = ({ key }: CacheRow) => [
   { store: "work" as const, key },
   { store: "workIndex" as const, key },
 ];
 
-const isExpired = (row: IndexRow) => Date.now() - row.updatedAt > DRAFT_MAX_AGE_MS;
+const isExpired = (row: { updatedAt: number }) => Date.now() - row.updatedAt > DRAFT_MAX_AGE_MS;
 
 // ---------------------------------------------------------------------------
 // The database, and the other windows
@@ -178,7 +198,10 @@ async function dropExpired(): Promise<void> {
     backend.change("workIndex", (rows) => {
       const expired = work(rows).filter(isExpired);
       old = expired.map((row) => row.key);
-      return expired.length > 0 ? { drop: expired.flatMap(bothRows) } : null;
+      // A reply that waits is not sent by itself any more long before this.
+      const over = claims(rows).filter(isExpired);
+      const drop = [...expired, ...over].flatMap(bothRows);
+      return drop.length > 0 ? { drop } : null;
     }),
   ).catch(() => undefined);
   if (old.length === 0) return;
@@ -225,7 +248,18 @@ export function noteWorkOwner(
     target,
     name,
     // Read now: a computer forgotten from here on must stop what comes later.
-    pass: passOf(() => inTurn(({ fence }) => fence.take([hostKey, target]))),
+    pass: passOf(() =>
+      inTurn(async ({ backend, fence }) => {
+        const generations = await fence.take([hostKey, target]);
+        // It answered, so what comes from it may be kept with the work again.
+        await backend.change("workIndex", (rows) => {
+          const key = droppedKey(target);
+          const isDropped = allows(rows, generations) && rows.some((row) => row.key === key);
+          return isDropped ? { drop: [{ store: "workIndex", key }] } : null;
+        });
+        return generations;
+      }),
+    ),
     stillWanted: () => !retired.has(owner) && !signedOut(),
   };
   owners.set(at, owner);
@@ -278,6 +312,11 @@ function tellForgotten(gone: (owner: Whose) => boolean, left: (owner: Whose) => 
   ownersChanged();
 }
 
+/** The account as it is now, for what is asked of it and answered later. */
+export function workAccount(): Pass {
+  return passOf(() => inTurn(({ fence }) => fence.take([])));
+}
+
 /**
  * Leaving the account forgets all of it, and refuses what other tabs still
  * write. A page keeps in memory what it holds of its own daemon or a direct
@@ -314,20 +353,37 @@ export async function forgetWorkOf(target: string | null, hostKey: string | null
  * Drops what came from the computers `gone` picks by target, and keeps the
  * person's words. For whenever their saved threads go without the person having
  * asked for it (`keptDataAccess`, and a computer that left the account). Returns
- * the computers it kept words of.
+ * the computers it kept words of. `asked` is the {@link workAccount} an answer
+ * about computers was asked of: one that comes after a sign-out changes nothing.
  */
 export async function dropWorkOrigins(
   gone: (target: string) => boolean,
+  asked?: Pass,
 ): Promise<{ target: string; name: string; host: null }[]> {
-  for (const listener of [...forgetListeners]) listener("stripped", ({ target }) => gone(target));
   const left = new Map<string, string>();
+  const account = await asked?.().catch(() => null);
+  if (account === null) return [];
   await inTurn(async ({ backend }) => {
-    const rows = work(await backend.getAll("workIndex")).filter((row) => gone(row.target));
+    const all = await backend.getAll("workIndex");
+    if (account && !allows(all, account)) return;
+    for (const listener of [...forgetListeners]) listener("stripped", ({ target }) => gone(target));
+    const rows = work(all).filter((row) => gone(row.target));
+    // Also of one with nothing stored yet: another tab may be about to.
+    const known = [...owners.values(), ...rows].map(({ target }) => target).filter(gone);
+    await backend.change("workIndex", (now) => {
+      if (account && !allows(now, account)) return null;
+      const put = [...new Set(known)].filter(gone).map((target) => ({
+        store: "workIndex" as const,
+        row: { key: droppedKey(target) },
+      }));
+      return put.length > 0 ? { put } : null;
+    });
     for (const { target, name = "" } of rows) left.set(target, name || (left.get(target) ?? ""));
     for (const { key, revision } of rows.filter((row) => !row.stripped)) {
       const stored = await backend.get<WorkRow>("work", key);
       if (!stored) continue;
       await backend.change("workIndex", (all) => {
+        if (account && !allows(all, account)) return null;
         // Written meanwhile, or the computer just accepted this device again.
         const row = work(all).find((other) => other.key === key);
         if (row?.revision !== revision || !gone(row.target)) return null;
@@ -406,6 +462,40 @@ export function useUnsentWork(target: string): {
 let page = Math.random().toString(36).slice(2);
 let written = 0;
 
+/**
+ * Claims a waiting reply for this window, before it goes by itself to a computer
+ * that would take a repeat as a second message (ADR-321). False when another
+ * window claimed it, or a run of the app that has ended: it may have been sent.
+ * Rejects where a claim cannot be stored.
+ */
+export async function claimReply(id: string): Promise<boolean> {
+  const answer: { isMine?: boolean } = {};
+  await inTurn(async ({ backend, fence }) => {
+    const account = await fence.take([]);
+    return backend.change("workIndex", (rows) => {
+      if (!allows(rows, account)) return null;
+      const key = `${CLAIMED}${id}`;
+      const claim = claims(rows).find((row) => row.key === key);
+      answer.isMine = !claim || claim.takenBy === page;
+      const row: ReplyClaim = { key, takenBy: page, updatedAt: Date.now() };
+      return claim ? null : { put: [{ store: "workIndex", row }] };
+    });
+  });
+  // i18n-ignore-next-line: the reply is kept as Not sent; never shown
+  if (answer.isMine === undefined) throw new Error("kept work: signed out");
+  return answer.isMine;
+}
+
+/** Gives a claim back: the reply never left this window. */
+export async function unclaimReply(id: string): Promise<void> {
+  await inTurn(({ backend }) =>
+    backend.change("workIndex", (rows) => {
+      const claim = claims(rows).find((row) => row.key === `${CLAIMED}${id}`);
+      return claim?.takenBy === page ? { drop: [{ store: "workIndex", key: claim.key }] } : null;
+    }),
+  ).catch(() => undefined);
+}
+
 export type KeptEntry<T> = {
   /** The rest of its key, after the parts asked for. */
   rest: string[];
@@ -428,6 +518,8 @@ export type KeptWork<T> = {
    * latest word (`pending`), and the database hears them in order.
    */
   remove: (owner: WorkOwner, parts: readonly string[]) => void;
+  /** Removes an entry whichever window wrote it: it may hold what must not be stored at all. */
+  purge: (owner: WorkOwner, parts: readonly string[]) => void;
   /** Whether the last value written is stored, so that a reload finds it. */
   holds: (owner: WorkOwner, parts: readonly string[]) => boolean;
   /**
@@ -466,7 +558,7 @@ export function createKeptWork<T>(
   kind: string,
   { maxChars, sizeOf, mayKeep = () => true, split, join, onElsewhere, onDiscard }: Options<T>,
 ): KeptWork<T> {
-  type Pending = { owner: WorkOwner; value: T | null };
+  type Pending = { owner: WorkOwner; value: T | null; whoever?: boolean };
   /** Values not stored yet, and entries not removed yet (null). */
   const pending = new Map<string, Pending>();
   const saving = new Map<string, { entry: Pending; done: Promise<void> }>();
@@ -495,7 +587,10 @@ export function createKeptWork<T>(
   };
 
   /** Whether the entry needs no further try: stored, removed, or not to be kept any more. */
-  async function settle(key: string, { owner, value: given }: Pending): Promise<boolean> {
+  async function settle(
+    key: string,
+    { owner, value: given, whoever = false }: Pending,
+  ): Promise<boolean> {
     const generations = await owner.pass();
     // Asked here and not for every letter typed: it reads the whole text.
     const isAllowed = given !== null && mayKeep(given, partsOf(key)?.parts ?? []);
@@ -513,6 +608,7 @@ export function createKeptWork<T>(
         // be lost, and a removal must still find what it left.
         const isOurs =
           !there ||
+          whoever ||
           there.revision === seen.get(key)?.revision ||
           there.revision.startsWith(`${page}-`);
         if (value === null) {
@@ -525,8 +621,20 @@ export function createKeptWork<T>(
         if (others.reduce((sum, row) => sum + row.size, size) > maxChars) return null;
         settled = true;
         const { hostKey, target, name } = owner;
-        const row = { key, kind, hostKey, target, name, revision, size, updatedAt: Date.now() };
-        const stored: WorkRow = { key, ...split(value, partsOf(key)?.parts ?? []) };
+        const isStripped = rows.some((other) => other.key === droppedKey(target));
+        const row = {
+          key,
+          kind,
+          hostKey,
+          target,
+          name,
+          revision,
+          size,
+          updatedAt: Date.now(),
+          ...(isStripped ? { stripped: true } : {}),
+        };
+        const words = split(value, partsOf(key)?.parts ?? []);
+        const stored: WorkRow = { key, ...words, ...(isStripped ? { origin: null } : {}) };
         return {
           put: [
             { store: "workIndex", row },
@@ -561,11 +669,11 @@ export function createKeptWork<T>(
     if (pending.size > 0) timer ??= setTimeout(flush, KEPT_WORK_RETRY_MS);
   }
 
-  function put(owner: WorkOwner, parts: readonly string[], value: T | null): void {
+  function put(owner: WorkOwner, parts: readonly string[], value: T | null, whoever = false): void {
     const key = keyOf(owner, parts);
     clock += 1;
     touched.set(key, clock);
-    pending.set(key, { owner, value });
+    pending.set(key, { owner, value, whoever });
   }
 
   async function readAll(owner: WorkOwner, parts: readonly string[]): Promise<KeptEntry<T>[]> {
@@ -698,6 +806,10 @@ export function createKeptWork<T>(
       put(owner, parts, null);
       // Once the code that asked is done: work that is only being moved about is
       // put back by then, and its row was never gone.
+      queueMicrotask(() => void flush());
+    },
+    purge(owner, parts) {
+      put(owner, parts, null, true);
       queueMicrotask(() => void flush());
     },
     holds(owner, parts) {

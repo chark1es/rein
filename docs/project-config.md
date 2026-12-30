@@ -222,7 +222,8 @@ Each setting `rein.json` can declare uses the first value it finds:
 Settings → Projects shows, for each registered project on the computer in front, whether its file
 is approved, which value each setting uses and where it came from. Leave a setting on **Inherit**
 to use the next one down. A change there touches only the setting you changed: what another device
-set for the same project meanwhile stays.
+set for the same project meanwhile stays. If another device changed that very setting since, rein says
+what it is now and asks before it replaces it.
 
 ## Phone and web
 

@@ -1593,7 +1593,6 @@ configs no longer name one. The handoff above (stop the daemon, verify `reind.ex
 the install record) is unchanged. Other machines can now ask this shell to update, through the
 daemon it started (ADR-095).
 
-
 ## ADR-044: A guest link is a narrow HTTP surface bound to one thread and one browser
 
 **Status:** Accepted
@@ -1849,7 +1848,6 @@ extended-length prefix, so a symlinked `~/Downloads` stays excluded. Warnings sa
 a limit was reached without naming message text. Kept text and titles pass
 through the existing token redactor before they reach the journal, and nothing is
 logged from a transcript.
-
 
 ## ADR-046: Two token populations for the two MCP audiences
 
@@ -3001,7 +2999,6 @@ order key, as in T3; moving it is a pin reorder. `Hello` reports
 that understands them. **Downgrading is unsupported**: an older daemon cannot
 decode the new event types in the log.
 
-
 ## ADR-057: Each host has an account-wide on/off switch, stored on Connect
 
 **Status:** Accepted
@@ -3227,7 +3224,6 @@ holding anything else falls back to `<repository>-<owner>` unless the person
 typed the folder name, which is never changed behind their back. Two clones
 into one folder are refused while the first runs. The URL a snapshot carries
 has any credentials removed.
-
 
 ## ADR-060: Chats have no project; a new worktree can start from origin
 
@@ -5020,7 +5016,6 @@ turns from per-row means and would make the page disagree with the daemon's own 
 account-limit windows (see above); merging every report by default, which would change the ids
 that prices, failover and sync rely on.
 
-
 ## ADR-085: Memory is a daemon store with daemon-decided scopes
 
 **Status:** Accepted (Phase 1; behind Settings → Labs → Memory, off by default)
@@ -5948,7 +5943,6 @@ or live events into saved logs (a log saved before the cursor would get a hole);
 cursor the daemon did not accept; holding the append lock while streaming with a smaller cap (any
 slow client still stalls appends); a server-side snapshot response carrying the threads (the
 existing list and `GetThread` paging already bound it).
-
 
 ## ADR-095: Desktop updates install silently, and any rein can update other machines
 
@@ -14318,7 +14312,6 @@ new start or a settled answer (installed, or gone) ends it. A machine that moved
 keeps writing its run's log. The sidebar pill settles a run whose end it did not hear after the
 same limit, and on a reconnect of the same client, as "lost track".
 
-
 ## ADR-178: One-RTT plain IK open/welcome, upgrade handshake piggyback, pipelined bootstrap, and non-blocking daemon startup
 
 - **Status:** Accepted
@@ -17404,7 +17397,6 @@ it was minted even while its agent kept using it.
 - A server that ignores SIGTERM takes up to 2 s longer to stop.
 - A turn that runs for more than a day without calling any rein tool can still lose its token; a
   timer that re-touches during a long turn is a follow-up.
-
 
 ## ADR-225: Subagents wake their idle parent and survive restarts; schedules keep time through sleep
 
@@ -22507,6 +22499,77 @@ them. Overload can return a retryable refusal. Workspace hints are best effort,
 so focus and manual refresh remain available. The daemon need not poll idle
 workspaces to keep this feature running.
 
+### The interface
+
+1. **A write goes out for what was on screen.** Every commit, push, pull, new
+   branch and pull request carries the branch, `head_commit` and remote of the
+   status the person decided from, "" for a branch without a commit. After a
+   commit the pin moves to the id the daemon returned, not to the status read
+   after it: a hook may have added a commit, and that one is then refused
+   instead of pushed. An id that could not be read matches nothing.
+2. **An open question never takes a newer status by itself.** The app compares
+   branch, commit and remote. If one differs, the buttons are off, the reason
+   stands in room kept for it, and **Look again** shows what is there now.
+   Changed files are no difference; holding on those too would stop every
+   commit beside a working agent. A refusal by the daemon ends in the same
+   look. It is never sent again by itself.
+3. **A push without a status after it is a push that worked.** The last known
+   changes stay and are marked. Nothing is offered from them, so the push is
+   not repeated. The status is asked for again after 2, 6 and 20 s, then only
+   when somebody looks.
+4. **Hints and badges are only taken while they are current.** A hint starts a
+   read at once and drops the one before it. Badges are matched by client,
+   workspace, folder and listing id, and wait for a listing they overtook. A
+   clean folder sends none. So a folder that is read again keeps its earlier
+   badges for at most 3 s.
+5. **Reviews that were not all read hold what merges, and nothing else.**
+   `mayAct` got two acts of its own for that, since closing or approving does
+   not rest on somebody else's approval.
+
+Rejected: taking a newer status into an open question and saying so
+afterwards, because a press can already be on its way; and holding every
+action on an incomplete review read, which would take away closing and
+reviewing for a verdict neither needs.
+
+## ADR-303: Share reconnect work without carrying access across sessions
+
+**Status:** accepted. Extends ADR-097 and ADR-290.
+
+### Context
+
+After a relay restart several computers on one account can reconnect together. Each
+hello checked every account link, and each device in a snapshot caused a separate
+rewrite of the daemon's encrypted registry. Even when the lists agree, links can
+expire and a restarted daemon still has to verify the keys it read from disk.
+
+### Decision
+
+- Reconcile a snapshot under the current session's ownership, in one candidate
+  registry. Compare durable fields after normalizing scopes. Reapply verification
+  on every snapshot and replace the file once if it changed or needs a retry.
+  On failure keep only access both states permit. Record removals in the sidecar,
+  preserving independent direct pairings. A confirmation belongs to one device
+  and key together.
+- Group overlapping hello reports by account. One worker takes the account lock
+  once per transaction, checks the daemon binding and repairs missing and expired
+  links. Reports arriving during that transaction get a fresh pass. Publish changes
+  after commit. Queue the connected audit before reading frames and drain the same
+  queue before recording the disconnect.
+- Authenticate the socket and recheck its credential after registration. Each open
+  still checks its own authority. An approved daemon can fetch the peer list and
+  keys together. The ordinary list response from an older relay tells it to fetch
+  the keys separately.
+- Reserve a file-backed journal reader before taking the append lock. Read the
+  head under the lock so the boundary with live events still follows commit order.
+
+### Consequences
+
+An isolated hello still repairs the account. A database outage can delay that work
+and audit delivery. Presence updates use bounded batches and discard failed batches
+so newer heartbeats can take their place. Replay still reads SQLite, which already
+accounts for pruning, journal replacement and filtered gaps. No new persistent
+index, schema migration or coordinated relay and daemon release is required.
+
 ## ADR-304: The shells bound the wait for a usable first screen
 
 **Status** Accepted. Extends ADR-120, ADR-221 and ADR-261.
@@ -22537,6 +22600,38 @@ content, and a broken interface update may never draw at all.
   interactive dismissal and floating keyboards. The existing inset and viewport rules remain
   the fallback and own the settled layout.
 
+## ADR-305: A launch owns its permit while the system starts the process
+
+**Status:** accepted. Extends ADR-140 and ADR-227.
+
+### Context
+
+Checking a working directory and starting a child can wait on a disconnected
+mount. Cancelling the async task cannot interrupt a system call already in
+progress. Releasing its launch permit at that point would let a CLI update
+replace the executable during the launch.
+
+### Decision
+
+Run these operations on Tokio's blocking pool. Allow eight concurrent
+starts. A call still blocked after one second gives up its normal slot so
+a healthy folder can proceed. Cap all outstanding calls at sixteen, including
+stalled ones. Wait at most three seconds for a slot and fifteen seconds for
+each operation. Keep handshakes and retry waits outside these limits.
+
+Pass the thread family to the worker. A worker takes a reference to the
+update permit just before it can launch a child, including for native forks.
+A folder check has no way to launch a child and needs no such reference.
+
+### Consequences
+
+Sixteen stuck system calls still prevent new launches. The caller gets an
+error explaining the wait and can try again. Cancelling or timing out the
+caller closes the result channel. A late child loses its owner and is
+terminated under the usual process supervision. For ACP, a guard explicitly
+kills the client until a session takes over because the reader and supervisor
+also hold the transport.
+
 ## ADR-306: Rewritten files keep the lines that survived
 
 **Status:** accepted.
@@ -22565,6 +22660,42 @@ An ambiguous diff within the original budget can need a second search. If the ca
 alone exceed the budget, both sides still count the whole middle as replaced. The shared
 fixture covers both limits. The wire format stays the same. With different versions, a
 file list can report a different total from the IDE bar, which counts the displayed diff.
+
+## ADR-308: Bound conversation import by decoded work and visible history
+
+**Status:** accepted.
+
+### Context
+
+A short exchange can contain thousands of progress and accounting records.
+A Codex rewind can refer to a compressed rollout by an offset in its original
+JSON Lines data. Neither the number of metadata records nor the size of the
+compressed file measures the history a person asked to keep.
+
+### Decision
+
+Stream metadata and turn boundaries in order. Count message records against
+the 100,000 record allowance and cap all input at one million lines per
+conversation. Keep the existing line, retained text and message limits.
+Charge decoded bytes, including rewind history, to the 4 GiB project budget.
+
+Use the host's optional `zstd` through the daemon's supervised process tree.
+Pass the open file on stdin and limit the decoder window and lifetime.
+Check the final exit status even when a rewind uses only a prefix. A failed
+read cannot claim the source. The next batch gives untried files priority
+over unchanged files that failed, while still allowing those files to retry.
+
+### Consequences
+
+Plain transcripts work without a decoder. A compressed ancestor may need
+decoding past the requested prefix to validate the frame. The daemon keeps
+only bounded retry hints in memory. These hints never decide identity.
+
+Named imports remain snapshots. A session ID alone cannot establish that a
+later transcript extends the saved one. Repeated text, redaction, the moving
+200-message window and local turns make matching by message text ambiguous.
+Appending safely would require a durable source position and revision, a
+check under the thread lock and an atomic update of both history and position.
 
 ## ADR-309: Unsaved IDE work is kept on the device, as the person's words
 
@@ -22717,6 +22848,7 @@ turn, because every place rein keeps is a row, and a turn is one row.
 - **A refusal asks the box, not the caller.** That somebody waits for the answer says nothing about what the
   box holds. If the draft, its files and its chips are all still there, the box keeps them. If not, the
   message stays in the thread as Not sent. There is always one copy, and nothing is sent again by itself.
+  A picture drawn on again meanwhile keeps its chip and is another file, so the files are compared themselves.
 - **The reason stays with the words,** by the draft or on the row, in memory only. A send without a box (a
   side chat, an app in the thread) neither sets nor clears the reason by the draft.
 - **A message in the transcript is sent.** Its item carries the id it was sent with, on its own computer and
@@ -22763,6 +22895,7 @@ page one.
   that mean something only together count as one (`DRAFT_PARTS` in `scheduleForm.ts`). What nobody
   touched here follows the saved task while the form is open. When both sides changed the same thing,
   nothing is sent until the person has been told and saves again, and a further change asks again.
+  A value that arrives, also as the answer to another field's save, never replaces words being typed.
 - **An answer belongs to the opening it was sent from.** Each opening of an editor is a session. A late
   save closes only its own, and only if nothing was written since; otherwise the words stay as a
   change to what was saved.
@@ -22773,9 +22906,15 @@ page one.
 - **A refresh is as deep as what it replaces.** Lists and comments are read again to the page they had,
   a page on its way included. A page asked for before the refresh is not added to it. The last file
   matches stay, out of reach, until the new search has its first.
+- **All pages of a read come from the client the first came from.** An account, a repository and a cursor
+  mean nothing to another computer, and one can be in front before the page has drawn it. The reading
+  also stops when its page goes.
 - **Saved settings this version cannot read are kept.** They do nothing here and go back unchanged.
-- **Only a person's request reloads the page for missing code.** What is fetched ahead may fail
-  quietly. A start that fails has its own guard in `theme-boot.js`, a plain script, since nothing of
+- **Only a person's request reloads the page for missing code,** and only while nothing is lost by it. What
+  is fetched ahead may fail quietly, its code and each of its texts by itself. A field somebody typed in
+  counts as unsaved until it is empty or gone, unless it says that its words are kept (`typedWords.ts`):
+  asking each form would miss one. The screen then offers Retry, and the browser asks before that reloads.
+  A phone's downloaded interface waits for the same. A start that fails has its own guard in `theme-boot.js`, a plain script, since nothing of
   the app is there to help. The bundle stays the page's own module script: a loader before it would
   cost every start a request.
 
@@ -22784,7 +22923,8 @@ page one.
 - A schedule, or an override, changed in the moment between the last read and the daemon's write is
   still replaced. Closing that needs the daemon to compare what the change was made to.
 - A refresh after an edit costs one request per loaded page. Linking an issue costs none any more.
-- The desktop app cannot take back an alert it has shown; a browser can.
+- The desktop app cannot take back an alert it has shown; a browser can. One that is raised before the
+  first summary of its thread goes only with a visit after that summary.
 
 ## ADR-318: The last places where something moves by itself, or looks unlike its neighbours
 
@@ -22815,7 +22955,8 @@ them also found the same faults in forms the source checks could not see.
 - **A part read late gets one height, and scrolls inside it.** The Commit dialog's files share one box in every state,
   a failed read included, instead of three lists that each grew.
 - **An embedded app is not seen before its height is known,** for at most 1.5 s, since an app need not say one. It
-  is transparent rather than hidden: it has to be laid out to measure itself. Its height is kept per
+  is transparent rather than hidden: it has to be laid out to measure itself. It is inert until then, so the
+  keyboard does not reach what nobody can see. Its height is kept per
   width, up to four. At a width it was never shown at, its place starts from the last height.
 - **A tip can live only while it shows** (`Tip lazy`), so a row of a long list costs one more component and no more
   elements. A screen reader hears it as `aria-description`, unless it repeats the name.
@@ -22928,6 +23069,96 @@ startup code names one text in seven.
 - Some rules of the composer and the pages remain in `quiet.css` away from the rest of their block.
 - A screen that uses a shared class has to import its sheet. `styles/screenSheets.test.ts` says which.
 - A text that startup code needs goes in `threadShell`; `bundle:check` fails when it reads `thread`.
+
+## ADR-321: What the app keeps names whose it is, and every late step checks that
+
+**Status:** accepted. Extends ADR-069, ADR-093, ADR-094, ADR-297, ADR-309 and ADR-315.
+
+### Context
+
+The app keeps threads, images, unsent words and settings on the device, for several computers, accounts, windows
+and the demo. A review found nine places where a step that came late asked what is selected now, instead of whose
+the data is. A tab that reconnected saved its threads under the computer another tab had picked. An old account's
+list of computers deleted the next account's threads. A computer switched off from another device lost its unsaved
+edits. A reply waiting for a direct pairing went to the computer paired in its place.
+
+### Decision
+
+**Everything kept names the identity it belongs to (account, computer's pinned identity, journal) from the
+connection or the press it came from, never from what is selected now. Every late step checks that identity inside
+its own transaction.**
+
+- **A connection says which computer it is.** Its threads are saved under the computer it dials and the journal its
+  hello named. The record of the computer in use, which all tabs share, only says where a new tab starts.
+- **The account's list of computers counts for the account that was asked.** The question notes the generation of
+  each database, and pruning compares it inside its own transaction.
+- **A switched-off computer is disconnected, and its threads and unsent work stay.** Only Remove on this device
+  deletes them.
+- **A waiting reply carries the pinned key and the journal it was written for.** Anywhere else it stays as Not
+  sent. On a pinned pairing, not knowing counts as a no, so a reply an older build kept without either is offered
+  too, unless the daemon's own id matches. Retry is for the computer the person looks at.
+- **A reply that goes by itself to a daemon without message ids is claimed first.** The claim is a row in the
+  database for unsaved work, written in one transaction, so one window has it. It outlives a crash and stays after
+  the answer, as another window can still hold the reply. If a claim cannot be stored within five seconds, the
+  reply is Not sent. A press that sends at once needs none if its stored copy could be marked as on its way. Newer
+  daemons answer a repeat with the first answer, so nothing changes for them.
+- **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
+  start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
+  written over is put back first.
+- **What was dropped stays dropped.** Dropping what came from a computer leaves a mark. A write that waited reads
+  it in its own transaction and stores the person's words alone, until a hello names that computer again.
+- **Every kind of unsent words is offered**, also with no computer connected. That includes the replies, drafts
+  and answers for a direct pairing that another one replaced.
+- **An edit whose file proves to be a secret one is removed at that moment**, whichever window wrote it.
+
+### What is kept, whose it is, what hides it, what deletes it
+
+"Out of reach" means that the computer refuses this device, left the account, or had its pairing replaced. "Offered"
+means listed under **n unsent** there. "A month" is 30 days unchanged.
+
+| Kind | Whose | Hidden by | Deleted by |
+| --- | --- | --- | --- |
+| Saved threads and lists (`rein-thread-cache`) | pinned identity and journal | a refusal | sign-out, Remove, replacing the pairing, leaving the account, 7 days of refusal, a month unused, the size limit |
+| Chat images (`rein-image-cache`) | journal | as their threads | with their threads, the size limit |
+| Unsaved edits, review comments (`rein-kept-work`) | pinned identity and journal | a refusal, leaving; the words are offered | save, close or send; sign-out, Remove, replacing the pairing, a month. What came from the computer goes with its threads |
+| Marks and claims in that database | pinned identity; the reply's id | never shown | sign-out; a mark with the next hello, a claim after a month |
+| Waiting and unsent replies (`heldReplies`) | computer, pinned identity, journal | out of reach; offered | the daemon's answer, Discard, a month (not during a refusal) |
+| Drafts, their files and chips (`draft.v2`, `attachments`, `composer-refs`) | host name, then thread or folder | out of reach; the text is offered | sending, clearing, a month (not during a refusal). Sign-out drops the files' bytes |
+| Stashed prompts (`prompt-stash`) | host name, then thread or folder | out of reach; offered | bringing one back, Discard |
+| Answers and queued edits (`approval-draft`, `queued-edit`) | host name and thread | out of reach; offered | the answer or save, Discard, a month (not during a refusal) |
+| Forms about a thread (`form-draft`) | host name and thread; a new name, the thread alone | out of reach; offered, but for a new name | sending, Discard, a month (not during a refusal) |
+| A start without an answer (`pendingStart`) | host name and folder | its draft closed | the answer; when read after a day |
+| Group changes that wait (`threadGroups.pending`) | computer and pinned identity | another pairing | the computer's answer, a month |
+| Forge comments, started reviews (`forge-comment`, `forge-sent`, `pr-reviews`, `form-draft`) | forge account | another account | posting, Discard, removing the account, a month (reviews: the newest 50) |
+| Review guides (`pr-guides`) | computer and forge account | another computer or account | the newest 20 are kept |
+| Computers of the account (`remote.computers`, `.active`, `.tickets`, `machines.removed`) | account | signed out | sign-out, Remove |
+| Checked and switched-off computers (`remote.verified`, `.switched-off`) | computer's id | never shown | Remove or a revoked device; the account's next list |
+| Computers out of reach (`refused.computers`) | pinned identity | no words left | an accepted connection, sign-out (the account's), a month after leaving |
+| Home screen widgets (`homeWidgets`) | computer | never | Remove, sign-out, switching it off, a month without hearing from it |
+| Recent searches (`threadSearchHistory`) | account | never | sign-out, the newest 8 are kept |
+| Notices and alerts (`devices.seenAt`, `push.*`, `loadNotice.hidden`) | account; device; computer | never shown | sign-out for `push.*`; else when over |
+| Credentials, pairing, SSH keys (the system's secret store, or `rein-secrets`) | account; pairing; SSH computer | never shown | sign-out; replacing or removing that one |
+| Choices for a computer or thread (`machines.*`, `projects.machine`, `pr-accounts`, `pr-routes`, `chat.prompt*`, `chat.toolCalls.threads`, `threadGroups.closed`, `newThread.workspace`) | computer, host name, thread or group | its computer is not there | the person changes it |
+| Settings of the app (theme, language, layout, shortcuts, chat, models, voice, updates, pull request views and viewed files, browser) | this device | never | the person changes them |
+| The demo's copies of all this | the demo | outside the demo | leaving it |
+
+The pass over the table found three more:
+
+- **Recent searches had no owner.** The next account was offered the last one's. Signing out clears them now.
+- **Waiting group changes named a pairing only as `local`.** They carry its pinned identity now.
+- **Drafts and their neighbours are kept by the host's name, and a name is no identity.** Two computers can share
+  one. Drafts of an existing thread are safe, as its id is unique. The draft or stash of a new thread in a folder
+  shows on any computer with that name, also after another account signed in. Moving six kinds of words to a new key,
+  with older builds still reading the old one, is a change of its own. **This one is open.**
+
+### Consequences
+
+- With an older daemon, a reply whose app died between the claim and the send is shown as May have been delivered,
+  though it never left.
+- The demo starts in the system's language and theme, as it no longer sees the real session's.
+- Signing out leaves drafts, stashed prompts, replies and forge comments on the device, as before. They are the
+  person's words. Review guides stay as well.
+- Replacing a direct pairing still deletes unsaved edits of its computer, as PRIVACY.md says.
 
 ## ADR-322: An answer goes to the request that was on screen, and no protection is claimed that is not in force
 

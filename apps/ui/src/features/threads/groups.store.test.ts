@@ -390,6 +390,22 @@ describe("thread group writes across computers (ADR-145)", () => {
     expect(groups.pendingGroupWrites()).toEqual([]);
   });
 
+  it("never makes a waiting change on the computer paired in the first one's place", async () => {
+    const { setKeptDataTarget } = await import("@/lib/store/refusals");
+    const pairedWith = (key: string) =>
+      setKeptDataTarget((machine) => (machine === "local" ? `paired:${key}` : machine));
+    pairedWith("a");
+    setStatus("local", "reconnecting");
+    await groups.renameThreadGroup(group(), "Launch");
+    expect(groups.pendingGroupWrites()).toHaveLength(1);
+    // A sync sends what this lists, and nothing else that waits.
+    pairedWith("b");
+    expect(groups.pendingGroupWrites()).toEqual([]);
+    // The first computer is paired again: it is still waiting for it.
+    pairedWith("a");
+    expect(groups.pendingGroupWrites()).toHaveLength(1);
+  });
+
   it("goes on to the next computer when one fails, and asks the failed one again later", async () => {
     fake.overrides.laptop = (body) => {
       if (body.type === "rename_thread_group") throw new Error("disk full");
@@ -869,6 +885,9 @@ describe("thread group writes across computers (ADR-145)", () => {
   });
 
   it("asks once before Unpin group, and Cancel sends nothing", async () => {
+    // The dialog's own loader waits for these texts.
+    const { ensureNamespaces } = await import("@/lib/i18n");
+    await ensureNamespaces(["dialogs"]);
     const { setConfirmUnpin } = await import("./settings");
     const { ThreadGroupDialogs } = await import("./ThreadGroupDialogs");
     setConfirmUnpin(true);

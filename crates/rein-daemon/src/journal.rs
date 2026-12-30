@@ -1584,6 +1584,19 @@ pub trait Journal: Send + Sync {
             .collect())
     }
 
+    /// Recheck the exact native identity found while parsing one transcript.
+    async fn owns_session(
+        &self,
+        source: rein_protocol::ImportSource,
+        id: &str,
+    ) -> Result<bool, JournalError> {
+        Ok(self
+            .owned_sessions()
+            .await?
+            .iter()
+            .any(|(harness, owned)| *harness == source.harness() && owned == id))
+    }
+
     /// Appends domain events plus their projected wire events in one call.
     ///
     /// The metadata upsert happens before the append so resume ids and usage
@@ -1734,6 +1747,14 @@ pub trait Journal: Send + Sync {
     /// Read while the append lock is held, this is the boundary between the
     /// subscribe replay and live events.
     async fn head(&self) -> Result<u64, JournalError>;
+
+    /// Reserve a reader before taking the append lane. Poll the returned
+    /// future only under the lane so the query sees all preceding commits.
+    async fn reserve_head(
+        &self,
+    ) -> Result<futures::future::BoxFuture<'_, Result<u64, JournalError>>, JournalError> {
+        Ok(self.head())
+    }
 
     /// How many projected events lie in `(after, through]`, and their stored
     /// size in bytes, counting at most `max_events + 1` of them.
@@ -2522,8 +2543,9 @@ pub trait Journal: Send + Sync {
     /// Claims a source conversation and writes its thread in one transaction.
     ///
     /// Returns the new thread's wire sequence numbers, or `None` when another
-    /// run had already claimed the source. A crash between the claim and the
-    /// thread write rolls both back, so a retry imports the conversation once.
+    /// run already claimed the source or a thread owns its native session.
+    /// A crash between the claim and the thread write rolls both back, so
+    /// a retry imports the conversation once.
     async fn commit_thread_import(
         &self,
         claim: &ImportedSourceRecord,
@@ -2651,6 +2673,9 @@ pub struct SqliteJournal {
     /// read.
     #[cfg(test)]
     instance: u64,
+    /// Full ownership scans during an import, for the batch-size test.
+    #[cfg(test)]
+    pub(crate) ownership_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Reads of a thread's whole log (`read_wire_since(_, 0)`), for tests
     /// that prove a path no longer needs one.
     #[cfg(test)]
@@ -2731,6 +2756,8 @@ impl SqliteJournal {
             after_commit: Default::default(),
             #[cfg(test)]
             instance: page_hook::next_instance(),
+            #[cfg(test)]
+            ownership_reads: Default::default(),
             #[cfg(test)]
             whole_reads: Default::default(),
             #[cfg(test)]
@@ -3215,6 +3242,13 @@ impl SqliteJournal {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_daemon_schedule_runs_task
              ON daemon_schedule_runs (task_id, run_id)",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_active_session
+             ON daemon_threads (harness, resume_id) WHERE resume_id IS NOT NULL",
         )
         .execute(&self.pool)
         .await?;
@@ -3991,6 +4025,13 @@ fn stored_event_json(event: &Event) -> Result<String, serde_json::Error> {
     }
 }
 
+async fn read_head(reader: &mut sqlx::SqliteConnection) -> Result<u64, JournalError> {
+    let head: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM daemon_wire_events")
+        .fetch_one(reader)
+        .await?;
+    Ok(head.unwrap_or(0) as u64)
+}
+
 /// Inserts wire events on any connection and returns their global sequences.
 async fn append_wire_on(
     conn: &mut sqlx::SqliteConnection,
@@ -4518,6 +4559,9 @@ impl Journal for SqliteJournal {
     }
 
     async fn owned_sessions(&self) -> Result<Vec<(HarnessKind, String)>, JournalError> {
+        #[cfg(test)]
+        self.ownership_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // One statement sees both sides of a concurrent switch consistently.
         let rows = sqlx::query_as::<_, (String, String)>(
             "SELECT harness, resume_id FROM daemon_threads
@@ -4529,6 +4573,15 @@ impl Journal for SqliteJournal {
         rows.into_iter()
             .map(|(kind, id)| Ok((decode_enum(&kind, "session harness")?, id)))
             .collect()
+    }
+
+    async fn owns_session(
+        &self,
+        source: rein_protocol::ImportSource,
+        id: &str,
+    ) -> Result<bool, JournalError> {
+        let mut conn = self.pool.acquire().await?;
+        owns_session_on(&mut conn, source.as_str(), id).await
     }
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
@@ -5062,10 +5115,20 @@ impl Journal for SqliteJournal {
     }
 
     async fn head(&self) -> Result<u64, JournalError> {
-        let head: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM daemon_wire_events")
-            .fetch_one(&self.reader)
-            .await?;
-        Ok(head.unwrap_or(0) as u64)
+        let mut reader = self.reader.acquire().await?;
+        read_head(&mut reader).await
+    }
+
+    async fn reserve_head(
+        &self,
+    ) -> Result<futures::future::BoxFuture<'_, Result<u64, JournalError>>, JournalError> {
+        // In-memory tests share the writer's sole connection. Never take
+        // that connection before the lane, which would invert lock order.
+        if self.reader.options().get_max_connections() == 1 {
+            return Ok(self.head());
+        }
+        let mut reader = self.reader.acquire().await?;
+        Ok(Box::pin(async move { read_head(&mut reader).await }))
     }
 
     async fn global_gap(
@@ -6456,6 +6519,22 @@ impl Journal for SqliteJournal {
     }
 }
 
+/// The active index and retired primary key are read in one snapshot.
+async fn owns_session_on(
+    conn: &mut sqlx::SqliteConnection,
+    harness: &str,
+    id: &str,
+) -> Result<bool, JournalError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM daemon_threads WHERE harness = ?1 AND resume_id = ?2)
+             OR EXISTS(SELECT 1 FROM daemon_retired_sessions WHERE harness = ?1 AND resume_id = ?2)",
+    )
+    .bind(harness)
+    .bind(id)
+    .fetch_one(conn)
+    .await?)
+}
+
 impl SqliteJournal {
     /// [`Journal::commit_thread_import`]'s transaction, with the row cache
     /// held by the caller.
@@ -6480,7 +6559,15 @@ impl SqliteJournal {
         .bind(claim.imported_at.to_rfc3339())
         .execute(&mut *tx)
         .await?;
+        // The claim insert took SQLite's writer lock. A session picked up
+        // since discovery must roll back that claim along with the import.
         if claimed.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        if let Some(id) = meta.resume_id.as_deref()
+            && owns_session_on(&mut tx, &plan.values.harness, id).await?
+        {
             tx.rollback().await?;
             return Ok(None);
         }
@@ -10497,6 +10584,46 @@ mod tests {
         let metas = journal.list_threads().await.unwrap();
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].thread_id.as_str(), "th_imported");
+    }
+
+    #[tokio::test]
+    async fn claiming_a_session_rechecks_active_and_retired_owners_inside_the_write() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let mut incoming = meta("th_incoming");
+        incoming.resume_id = Some("late".into());
+        let claim = ImportedSourceRecord {
+            key: "claude_code:session:late".into(),
+            thread_id: incoming.thread_id.clone(),
+            path: "/tmp/late.jsonl".into(),
+            imported_at: Utc::now(),
+        };
+        assert!(journal.owned_sessions().await.unwrap().is_empty());
+        let mut owner = meta("th_owner");
+        for resume in [Some("late".to_owned()), None] {
+            owner.resume_id = resume;
+            journal.upsert_thread(&owner).await.unwrap();
+            assert!(
+                journal
+                    .commit_thread_import(&claim, &incoming, &[], &[])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(journal.list_imported_sources().await.unwrap().is_empty());
+            assert_eq!(journal.list_threads().await.unwrap().len(), 1);
+        }
+        incoming.harness = HarnessKind::Codex;
+        let other = ImportedSourceRecord {
+            key: "codex:session:late".into(),
+            ..claim
+        };
+        assert!(
+            journal
+                .commit_thread_import(&other, &incoming, &[], &[])
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

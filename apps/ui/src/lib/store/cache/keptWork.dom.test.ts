@@ -227,6 +227,57 @@ describe("work kept on this device", () => {
     expect(stored()).toEqual(["others"]);
   });
 
+  it("comes without what was dropped when its write was still waiting in another window", async () => {
+    const one = await openPage();
+    const two = await openPage();
+    await one.reach("journal:a", "machine:m_1");
+    const owner = await two.reach("journal:a", "machine:m_1");
+    two.kept.write(owner, ["a"], "words|theirs");
+    // The computer leaves the account; this window has not heard of it.
+    one.forgetRemovedMachines(["m_2"]);
+    await one.kept.list(owner, []);
+    await two.kept.flush();
+    expect(rows()).toMatchObject([{ text: "words", origin: null }]);
+
+    // Back, and a hello later, it is kept whole again.
+    const again = await openPage();
+    const back = await again.reach("journal:a", "machine:m_1");
+    again.kept.write(back, ["b"], "new|theirs");
+    await again.kept.flush();
+    expect(rows()).toMatchObject([{ origin: null }, { text: "new", origin: "theirs" }]);
+  });
+
+  it("is purged whichever window wrote it", async () => {
+    const one = await openPage();
+    const two = await openPage();
+    const mine = await one.reach("journal:a");
+    const theirs = await two.reach("journal:a");
+    one.kept.write(mine, ["a"], "holds a secret");
+    await one.kept.flush();
+    two.kept.purge(theirs, ["a"]);
+    await two.kept.flush();
+    expect(stored()).toEqual([]);
+  });
+
+  it("is not touched by an old account's list that arrives after another tab signed in anew", async () => {
+    const old = await openPage();
+    const asked = old.askedAccount();
+    await asked?.work();
+    const other = await openPage();
+    await other.forgetSavedThreads();
+    const owner = await other.reach("journal:b", "machine:m_b");
+    other.kept.write(owner, ["a"], "words|theirs");
+    await other.kept.flush();
+
+    old.forgetRemovedMachines(["m_a"], asked);
+    // Nor when the news of the sign-out has not reached this tab yet.
+    localStorage.clear();
+    old.forgetRemovedMachines(["m_a"], asked);
+    expect(await old.dropWorkOrigins(() => true, asked?.work)).toEqual([]);
+    expect(rows()).toMatchObject([{ text: "words", origin: "theirs" }]);
+    expect(old.askedAccount()).not.toBeNull();
+  });
+
   it("keeps the words for a computer that left the account by somebody else's hand", async () => {
     const page = await openPage();
     const owner = await page.reach("journal:a", "machine:m_1");

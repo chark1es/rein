@@ -11,31 +11,35 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import type { UnsentWords } from "@/lib/unsentWords";
+
+/** Why it did not get them: it refuses this device, left the account, or another pairing replaced it. */
+type Why = "refuses" | "left" | "replaced";
+const BODY = { refuses: "body", left: "leftBody", replaced: "replacedBody" } as const;
 
 /** Words the person wrote for a computer that never got them. */
 export type Unsent = {
   id: string;
-  kind: "reply" | "draft" | "edit" | "comment";
+  kind: "reply" | "draft" | "edit" | "comment" | UnsentWords["kind"];
   /** The file it is about. */
   about?: string;
   text: string;
   discard: () => void;
 };
 
-/** What was written for a computer that refuses this device, or left the account, to copy or discard. */
+/** What was written for a computer that is out of reach, to copy or discard. */
 export function UnsentDialog({
   open,
   onOpenChange,
   name,
-  left,
+  why,
   unsent,
   onDiscarded,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   name: string;
-  /** It is no longer in the account. */
-  left: boolean;
+  why: Why;
   unsent: Unsent[];
   onDiscarded: () => void;
 }) {
@@ -46,9 +50,7 @@ export function UnsentDialog({
         <DialogHeader>
           <DialogTitle>{t("hiddenComputer.title", { name })}</DialogTitle>
           <DialogDescription>
-            {t(`hiddenComputer.${unsent.length === 0 ? "empty" : left ? "leftBody" : "body"}`, {
-              name,
-            })}
+            {t(`hiddenComputer.${unsent.length === 0 ? "empty" : BODY[why]}`, { name })}
           </DialogDescription>
         </DialogHeader>
         <DialogBody>

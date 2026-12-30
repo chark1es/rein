@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ProtoErrorCode, ThreadSearchHit } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { getClient } from "@/lib/store/appStore";
 import { isEmptyQuery, parseSearchQuery } from "@/lib/threadSearch";
@@ -95,7 +96,11 @@ const UNKNOWN: ReadonlySet<ProtoErrorCode> = new Set<ProtoErrorCode>([
   "not_implemented",
 ]);
 
-type State = Omit<MessageSearch, "searchOlder"> & { next: number | undefined };
+type State = Omit<MessageSearch, "searchOlder"> & {
+  next: number | undefined;
+  /** The computer these hits are of, which `next` is a place in. */
+  client: ReinClient | null;
+};
 
 const NONE: State = {
   query: "",
@@ -104,6 +109,7 @@ const NONE: State = {
   more: false,
   failed: false,
   next: undefined,
+  client: null,
 };
 
 /**
@@ -135,14 +141,15 @@ export function useMessageSearch(query: string, enabled: boolean): MessageSearch
     const live = () => generation.current === mine;
     setState({ ...NONE, query: trimmed, loading: true });
     const timer = setTimeout(() => {
-      collectMessageHits((request) => getClient().request(request), trimmed, { live })
+      const client = getClient();
+      collectMessageHits((request) => client.request(request), trimmed, { live })
         .then(({ hits, next, failed }) => {
           if (!live()) return;
           const more = next !== undefined;
-          setState({ query: trimmed, hits, loading: false, more, failed, next });
+          setState({ query: trimmed, hits, loading: false, more, failed, next, client });
         })
         .catch(() => {
-          if (live()) setState({ ...NONE, query: trimmed, failed: true });
+          if (live()) setState({ ...NONE, query: trimmed, failed: true, client });
         });
     }, MESSAGE_SEARCH_DELAY_MS);
     return () => {
@@ -157,7 +164,8 @@ export function useMessageSearch(query: string, enabled: boolean): MessageSearch
     const mine = generation.current;
     const live = () => generation.current === mine;
     setState({ ...current, loading: true });
-    collectMessageHits((request) => getClient().request(request), current.query, {
+    const client = current.client ?? getClient();
+    collectMessageHits((request) => client.request(request), current.query, {
       before: current.next,
       seen: new Set(current.hits.map((hit) => hit.thread_id)),
       live,
@@ -171,6 +179,7 @@ export function useMessageSearch(query: string, enabled: boolean): MessageSearch
           more: next !== undefined,
           failed,
           next,
+          client,
         });
       })
       .catch(() => {
@@ -178,7 +187,7 @@ export function useMessageSearch(query: string, enabled: boolean): MessageSearch
       });
   }, []);
 
-  const { next: _next, ...result } = state;
+  const { next: _next, client: _client, ...result } = state;
   if (!enabled || isEmptyQuery(parseSearchQuery(trimmed))) {
     return { ...NONE, query: trimmed, searchOlder };
   }

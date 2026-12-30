@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const host = vi.hoisted(() => ({
   restarts: 0,
+  released: [] as string[],
+  forgotten: [] as string[],
   toasts: [] as { variant?: string; title?: string; description?: string }[],
 }));
 
@@ -10,13 +12,20 @@ vi.mock("@/lib/store/appStore", () => ({
   keepMachine: () => undefined,
   bringMachineToFront: () => false,
   focusMachine: () => false,
-  releaseMachine: () => undefined,
+  releaseMachine: (key: string) => host.released.push(key),
   pushToast: (toast: { title?: string; description?: string }) => host.toasts.push(toast),
   restartConnection: () => {
     host.restarts += 1;
   },
   navigate: vi.fn(),
   getState: () => ({ focus: null, elsewhere: {}, connection: { status: "online" } }),
+}));
+
+vi.mock("@/lib/store/cache/instance", async (original) => ({
+  ...(await original<typeof import("@/lib/store/cache/instance")>()),
+  forgetSavedTarget: async (target: string) => {
+    host.forgotten.push(target);
+  },
 }));
 
 import type { MachineHost, MachineSummary } from "@/gen";
@@ -29,7 +38,8 @@ import {
   withConnectSwitches,
   withHostEnabled,
 } from "@/lib/host-switch";
-import type { ActiveRemote } from "./active";
+import { memoryStorage } from "@/lib/platform/storageNamespace";
+import { type ActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
 import {
   activateMachine,
   getRemoteState,
@@ -38,6 +48,7 @@ import {
   remoteStore,
   setHostEnabled,
 } from "./remoteStore";
+import { isRemovedHere } from "./removedMachines";
 import { setConnectClient } from "./session";
 import { noteMachineRefused } from "./switchGate";
 
@@ -109,6 +120,8 @@ function stateHost(id: string): MachineHost | undefined {
 beforeEach(() => {
   host.restarts = 0;
   host.toasts = [];
+  host.released = [];
+  host.forgotten = [];
 });
 
 afterEach(() => {
@@ -183,7 +196,7 @@ describe("switching a host", () => {
 
     expect(getRemoteState().active).toBeNull();
     expect(getRemoteState().activeMachineId).toBeNull();
-    expect(host.restarts).toBe(1);
+    expect(host.released).toEqual([`machine:${ATLAS.id}`]);
     expect(host.toasts.at(-1)?.title).toBe("atlas is disabled, so rein disconnected from it.");
   });
 
@@ -226,7 +239,25 @@ describe("a host switched off elsewhere", () => {
 
     expect(stateHost("host-atlas")?.enabled).toBe(false);
     expect(getRemoteState().activeMachineId).toBeNull();
-    expect(host.restarts).toBe(1);
+    expect(host.released).toEqual([`machine:${ATLAS.id}`]);
+    // Switched off, not removed: nothing kept of it goes, and it may come back.
+    expect(host.forgotten).toEqual([]);
+    expect(isRemovedHere(ATLAS.id)).toBe(false);
+  });
+
+  it("leaves another tab's computer alone when this one's is switched off", async () => {
+    signedIn(true);
+    vi.stubGlobal("window", { localStorage: memoryStorage() });
+    writeActiveRemote({ ...ACTIVE, machineId: "machine-other" });
+    try {
+      setConnectClient(fakeClient([withHostEnabled(ATLAS, "host-atlas", false)]) as never);
+      expect(await refreshMachines()).toBe(true);
+      expect(host.released).toEqual([`machine:${ATLAS.id}`]);
+      expect(readActiveRemote()?.machineId).toBe("machine-other");
+      expect(host.forgotten).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("does not resume a saved machine that was switched off", async () => {
@@ -236,7 +267,7 @@ describe("a host switched off elsewhere", () => {
     expect(await refresh()).toBe(true);
 
     expect(getRemoteState().active).toBeNull();
-    expect(host.restarts).toBe(1);
+    expect(host.released).toEqual([`machine:${ATLAS.id}`]);
   });
 
   it("keeps a switch this device just flipped while Connect has not answered", async () => {
@@ -348,7 +379,7 @@ describe("disconnecting on a switch", () => {
     noteMachineRefused(ATLAS.id);
 
     expect(getRemoteState().activeMachineId).toBeNull();
-    expect(host.restarts).toBe(1);
+    expect(host.released).toEqual([`machine:${ATLAS.id}`]);
     expect(host.toasts.at(-1)?.title).toBe("atlas is disabled, so rein disconnected from it.");
   });
 });

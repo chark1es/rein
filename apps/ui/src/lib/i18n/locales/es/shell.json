@@ -413,6 +413,10 @@
       "message": "Este ordenador todavía no puede dejar que sus agentes usen este navegador.",
       "hint": "Actualiza rein en ese ordenador para que sus agentes puedan usar el navegador."
     },
+    "localSpeechGuardUnsupported": {
+      "message": "Este equipo no puede garantizar que las grabaciones se queden en él.",
+      "hint": "Actualiza rein en el equipo antes de usar el dictado local o eliminar un modelo."
+    },
     "localSpeechUnsupported": {
       "message": "Este ordenador todavía no puede ejecutar modelos de voz.",
       "hint": "Actualiza rein en ese ordenador y vuelve a abrir los ajustes de Voz."
@@ -893,6 +897,8 @@
     "left": "{{name}} ya no está en tu cuenta",
     "leftKept": "Lo que escribiste para ese equipo y no enviaste se queda aquí hasta 30 días.",
     "leftBody": "{{name}} no llegó a recibir esto. Copia lo que aún necesites. Se queda aquí hasta 30 días, hasta que lo descartes o {{name}} vuelva a tu cuenta.",
+    "replaced": "Otro emparejamiento reemplazó a {{name}}",
+    "replacedBody": "{{name}} no llegó a recibir esto. Copia lo que aún necesites. Se queda aquí hasta 30 días, hasta que lo descartes o vuelvas a emparejar {{name}}.",
     "unsent_one": "{{count, number}} sin enviar",
     "unsent_many": "{{count, number}} sin enviar",
     "unsent_other": "{{count, number}} sin enviar",
@@ -903,6 +909,11 @@
     "draft": "Borrador",
     "edit": "Edición sin guardar",
     "comment": "Comentario de revisión",
+    "answer": "Respuesta a una pregunta",
+    "queued": "Edición de un mensaje en cola",
+    "stash": "Prompt guardado aparte",
+    "side": "Mensaje del chat lateral",
+    "form": "Escrito en un formulario",
     "discard": "Descartar"
   }
 }

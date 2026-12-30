@@ -56,7 +56,8 @@
   "reviewChip": {
     "changes_requested": "Changes requested",
     "approved": "Approved",
-    "commented": "Review comments"
+    "commented": "Review comments",
+    "unknown": "Review unknown"
   },
   "mergeable": {
     "mergeable": "No conflicts",
@@ -663,5 +664,9 @@
     "unread": "What it was written for could not be read.",
     "unclaimed": "A review was started here on this device, before rein kept which account wrote it.",
     "claim": "It is from this account"
+  },
+  "reviewsPartial": {
+    "held": "Some reviews could not be read, so rein cannot tell whether an approval still stands. Merging waits until they are read.",
+    "unknown": "Some reviews could not be read. The verdict is unknown."
   }
 }

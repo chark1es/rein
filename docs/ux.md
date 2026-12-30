@@ -449,7 +449,7 @@ reads the newest messages first; when older ones remain, **Search older messages
 While messages are still searched the palette says so rather than that nothing matches, and when
 they could not all be read, **Search messages again** goes on from where it failed.
 A message that **Edit from here** removed is never found (ADR-263).
-Recent searches show while the box is empty (per device), and a message match opens the thread
+Recent searches show while the box is empty (per device, until you sign out), and a message match opens the thread
 with find on the matching words (ADR-110).
 
 ---
@@ -675,7 +675,7 @@ The desktop's floating notice (called the banner below) and the phone's line und
 | `host_unreachable` | transient | “Can't reach **atlas**” | Retry now |
 | `approval_pending` | transient | “Waiting for **atlas** to let this device in” | Retry now |
 | `signed_out` | blocked | “Sign in again to reach **atlas**” | Sign in (Settings → Account) |
-| `auth_expired` | blocked | “**atlas** no longer accepts this device · its threads are hidden here” (a computer in the background says it after the thread list, with **n unsent** for what was written for it; ADR-297) | Open settings (Hosts & devices) |
+| `auth_expired` | blocked | “**atlas** no longer accepts this device · its threads are hidden here” (a computer in the background says it after the thread list, with **n unsent** for what was written for it: replies, drafts, stashed prompts, answers, edits of queued messages, side chats and forms, and work in the IDE. A computer that left the account, or whose pairing was replaced, stands there only for such words, also with no computer connected; ADR-297, ADR-321) | Open settings (Hosts & devices) |
 | `host_disabled` | blocked | “**atlas** is switched off” | Open settings |
 | `unsupported_version` | blocked | “**atlas** runs a rein version this app can't use” | Retry now (after updating) |
 
@@ -754,7 +754,7 @@ requests) leave threads out of both.
 | Unsupported MCP | “Unsupported.” | “Codex on orion can’t receive HTTP MCP servers. Use the stdio bridge or pick another harness.” |
 | Pairing expired | “Invalid token.” | “This pairing link expired. Generate a new one on **atlas**.” |
 | Missing secret | “Auth error.” | “The credential for **linear** isn’t stored on **orion**. Add it there to enable this target.” |
-| Offline write | “You are offline.” | The reply stays in the thread as *Waiting for connection* and sends when **atlas** reconnects; after two minutes it is *Not sent*, words kept, with Retry. |
+| Offline write | “You are offline.” | The reply stays in the thread as *Waiting for connection* and sends when **atlas** reconnects; after two minutes it is *Not sent*, words kept, with Retry. It only ever goes to the computer it was written for (ADR-321). |
 | Permission | “Forbidden.” | “You can view this thread but not approve. Ask the owner of **atlas** for approval access.” |
 | File moved | “404.” | “Couldn’t open `src/auth/session.ts`. It may have moved or been deleted.” [`Reveal in tree`] |
 | Model missing | “Invalid model.” | “**sonnet-5.5** isn’t available on **atlas**. Pick another model or refresh the list.” |

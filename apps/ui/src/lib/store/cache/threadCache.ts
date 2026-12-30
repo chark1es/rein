@@ -748,7 +748,10 @@ export class ThreadCache {
    * Forgets the targets and hosts `pick` names of the pointers, and whatever
    * points at such a host.
    */
-  private async forget(pick: (pointers: readonly TargetRow[]) => string[]): Promise<string[]> {
+  private async forget(
+    pick: (pointers: readonly TargetRow[]) => string[],
+    asked?: Generations,
+  ): Promise<string[]> {
     let names: string[] = [];
     await this.fence.forget((rows) => {
       const pointers = rows.filter((row) => !isGeneration(row)) as TargetRow[];
@@ -757,7 +760,7 @@ export class ThreadCache {
         ({ key, hostKey }) => names.includes(key) || names.includes(hostKey),
       );
       return { names, drop: going.map(({ key }) => ({ store: "targets", key })) };
-    });
+    }, asked);
     if (names.length === 0) return [];
     for (const name of names) this.targetsReached.delete(name);
     await this.onForgotten?.(names);
@@ -775,11 +778,13 @@ export class ThreadCache {
    * account its daemon is signed in to, which for a direct pairing or a daemon
    * reached by address can be another account entirely; such hosts keep their
    * own forget paths and the age and size limits. A host another target still
-   * points at stays.
+   * points at stays. `asked` is the {@link account} the list was asked of: an
+   * answer that comes after a sign-out, in any tab, deletes nothing.
    */
-  keepMachines(keep: ReadonlySet<string>): Promise<void> {
+  async keepMachines(keep: ReadonlySet<string>, asked?: Pass): Promise<void> {
     const leaves = (target: string) =>
       target.startsWith("machine:") && !keep.has(target.slice("machine:".length));
+    const account = await asked?.();
     return this.serial(async () => {
       await this.forget((pointers) => {
         const leaving = [
@@ -796,7 +801,7 @@ export class ThreadCache {
           ...pointers.filter(({ key }) => key === target).map(({ hostKey }) => hostKey),
         ]);
         return reached.filter((name) => !staying.has(name));
-      });
+      }, account);
     });
   }
 
@@ -820,6 +825,11 @@ export class ThreadCache {
         await this.backend.delete("targets", key);
       }
     });
+  }
+
+  /** The account as it is now, for what is asked of it and answered later ({@link keepMachines}). */
+  account(): Pass {
+    return passOf(() => this.serial(() => this.fence.take([])));
   }
 
   /** Forgets everything saved, whichever tab saved it, and refuses what other tabs still write. */

@@ -152,9 +152,16 @@ import {
   setImageHost,
   signedOutElsewhere,
 } from "./cache/instance";
-import { noteWorkOwner } from "./cache/keptWork";
+import { claimReply, noteWorkOwner, unclaimReply } from "./cache/keptWork";
 import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
-import { type HeldStatus, readAllHeldReplies, removeHeldReply, saveHeldReply } from "./heldReplies";
+import {
+  type ComputerIdentity,
+  type HeldStatus,
+  heldReplyIsOver,
+  readAllHeldReplies,
+  removeHeldReply,
+  saveHeldReply,
+} from "./heldReplies";
 import { knownNotKept } from "./keptMachines";
 import {
   defaultNewThreadMachine,
@@ -200,9 +207,11 @@ import {
   endRefusals,
   expiredTargets,
   keptDataAccess,
+  keptDataTarget,
   nextExpiry,
   noteAccepted,
   noteRefusal,
+  noteReplaced,
   onRefusalsChange,
   refusalOf,
   refuses,
@@ -2731,7 +2740,7 @@ export function startConnection(): void {
   sweepRefused();
   // Saved threads render while the socket opens; their cursor lets the first
   // subscribe ask only for the gap since they were saved.
-  cacheTargetKey = needsComputer(readBootConfig()) ? null : cacheTarget();
+  cacheTargetKey = focus === null ? null : cacheTargetFor(focus);
   app.seedCursor(showSavedThreads(app, cacheTargetKey));
   startOrPark(app);
 }
@@ -2832,6 +2841,25 @@ type BackgroundMachine = {
 const background = new Map<MachineKey, BackgroundMachine>();
 /** The hello of the client in front, kept for when it moves to the back. */
 let frontReady: ReadyInfo | null = null;
+/** The computer each connection's last hello came from. */
+const reachedBy = new WeakMap<ReinClient, ComputerIdentity>();
+
+/**
+ * The computer a reply to `machine` is for: the one its connection reached, or
+ * before a hello the one whose saved threads are shown.
+ */
+function identityOf(machine: MachineKey | null): ComputerIdentity {
+  const app = outboxClient(machine);
+  const reached = app ? reachedBy.get(app) : undefined;
+  if (reached) return reached;
+  if (machine === null || machine === getState().focus) {
+    return { target: cacheTargetKey, hostKey: viewHostKey };
+  }
+  return {
+    target: cacheTargetFor(machine),
+    hostKey: getState().elsewhere[machine]?.savedData?.hostKey ?? null,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Which threads each computer streams (ADR-114, per computer by ADR-115)
@@ -3280,7 +3308,12 @@ function wireClient(app: ReinClient): void {
     // too: the replayed hello's would undo a newer push (ADR-140).
     if (replayingReady) return;
     // It accepts this device: what was hidden of it may be used from here on.
-    noteAccepted(app === client ? frontKey() : (clientKeys.get(app) ?? LOCAL_MACHINE));
+    const answered = app === client ? frontKey() : (clientKeys.get(app) ?? LOCAL_MACHINE);
+    reachedBy.set(app, {
+      target: cacheTargetFor(answered),
+      hostKey: hostKeyFor(info.journalId ?? null, info.daemonMachineId),
+    });
+    noteAccepted(answered);
     noteHostLoad(app, machineOfClient(app), info.hostLoad ?? null);
     if (app !== client) {
       backgroundReady(app, info);
@@ -4046,8 +4079,9 @@ export function releaseMachine(key: MachineKey): void {
     leaveThreadOf(key);
     return;
   }
-  // Nothing else is connected: the configuration decides, as before.
-  clearActiveRemote();
+  // Nothing else is connected: the configuration decides, as before. It stays
+  // as it is when it names another computer, which another tab uses.
+  if (readActiveRemote()?.machineId === machineIdOf(key)) clearActiveRemote();
   const { [key]: _gone, ...machines } = getState().machines;
   setState({ ...getState(), machines });
   restartConnection();
@@ -4904,12 +4938,14 @@ function adoptLiveHost(info: ReadyInfo): void {
   if (shown !== null && shown !== hostKey) dropShownView();
   liveHostKey = hostKey;
   lastLiveHostKey = hostKey;
-  // The target is read again now: a pairing whose handshake just finished
-  // has a pin it did not have at boot.
-  cacheTargetKey = cacheTarget();
+  // The computer this connection dials, not the one in use by the record every
+  // tab shares: another tab may have picked its own since. Its target is read
+  // again now: a pairing whose handshake just finished has a pin it did not
+  // have at boot.
+  const key = frontKey();
+  cacheTargetKey = cacheTargetFor(key);
   liveTarget = cacheTargetKey;
-  liveMachineId = info.daemonMachineId ?? (activeMachineId() || null);
-  const key = (client && clientKeys.get(client)) ?? getState().focus;
+  liveMachineId = info.daemonMachineId ?? machineIdOf(key);
   noteWorkOf(key, liveTarget, hostKey);
   // The list on screen is this connection's only once it sends one.
   listedHostKey = null;
@@ -4980,6 +5016,14 @@ function noteRefusedBy(key: MachineKey): void {
   noteRefusal(key, { name, host });
   sweepRefused();
   if (sshIdOf(key) === null) retryRefusedLater();
+}
+
+/** Another pairing is about to take the place of this device's own, kept under `target`. */
+export function notePairingReplaced(target: string): void {
+  const slice = sliceFor(LOCAL_MACHINE);
+  const host = slice?.localHostId ?? null;
+  const known = getState().machines[LOCAL_MACHINE]?.name;
+  noteReplaced(target, { name: known ?? (host ? slice?.hosts[host]?.name : null) ?? "", host });
 }
 
 /** One this tab is connected to accepts this device, whatever another tab was told. */
@@ -8130,6 +8174,9 @@ export const OUTBOX_MAX_PER_THREAD = 20;
 /** Pause before asking again when a send timed out on a live connection. */
 export const OUTBOX_RETRY_PAUSE_MS = 1_500;
 
+/** How long storage may take to say whether a waiting reply is this window's to send. */
+const REPLY_CLAIM_WAIT_MS = 5_000;
+
 /** One message the outbox owns until the daemon answers it (ADR-093). */
 type OutboxEntry = {
   /**
@@ -8155,6 +8202,8 @@ type OutboxEntry = {
   since: number;
   /** The daemon the message was written for, when the client knew it. */
   daemonMachineId: string | null;
+  /** The computer it was written for, as its connection named it. */
+  identity: ComputerIdentity;
   /**
    * Whether an earlier attempt may have reached a daemon: its answer was
    * lost after the frame was written. See [`mayResend`].
@@ -8177,6 +8226,10 @@ type OutboxEntry = {
    * discards it, so a reload brings it back (`heldReplies`).
    */
   held: boolean;
+  /** This window alone sends it by itself (`claimReply`). */
+  claimed?: boolean;
+  /** The person asked for it just now, in this very step: nothing else can have sent it. */
+  pressed?: boolean;
   /**
    * The composer waiting on this send's first answer. A refusal it hears
    * leaves the draft in the composer; one heard later keeps the row instead.
@@ -8225,6 +8278,26 @@ function mayResend(entry: OutboxEntry, deduplicates: boolean): boolean {
   return !entry.maybeSent || (deduplicates && !entry.maybeSentUnkeyed);
 }
 
+/**
+ * Whether the connection to an entry's computer still reaches that computer. A
+ * direct pairing is `local` whichever computer it is with, so its pinned key and
+ * its journal say; where the pairing is pinned, not knowing is a no.
+ */
+function reachesItsComputer(entry: OutboxEntry): boolean {
+  const id = entry.daemonMachineId;
+  // The daemon that computer's own connection reached, from its hello.
+  const reached = sliceFor(entry.machine)?.daemonMachineId ?? null;
+  if (id && reached && reached !== id) return false;
+  const { target, hostKey } = entry.identity;
+  const now = identityOf(entry.machine);
+  const isJournal = hostKey !== null && hostKey === now.hostKey;
+  const areJournals = hostKey?.startsWith("journal:") && now.hostKey?.startsWith("journal:");
+  if (areJournals && !isJournal) return false;
+  if (target === now.target) return true;
+  // An older build noted no more than the daemon's own id.
+  return (target === null || now.target === null) && (isJournal || (id !== null && id === reached));
+}
+
 /** Messages waiting for an answer, oldest first, across threads. */
 const outbox: OutboxEntry[] = [];
 /** Threads whose outbox is being worked through now (`pumpKey`). */
@@ -8258,14 +8331,14 @@ export function clientItemId(clientMessageId: string): string {
  * attempt that is about to leave: the stored copy then says it may have
  * arrived (to a daemon that does or does not deduplicate), so a run that dies
  * before the answer never resends it blindly. The attempt's outcome rewrites
- * or removes the copy.
+ * or removes the copy. False when the stored copy does not say so.
  */
 function persistHeld(
   entry: OutboxEntry,
   status: HeldStatus,
   inFlight?: { deduplicates: boolean },
-): void {
-  if (!entry.held) return;
+): boolean {
+  if (!entry.held) return true;
   const stored = saveHeldReply(entry.host, entry.threadId, {
     clientMessageId: entry.clientMessageId,
     text: entry.text,
@@ -8274,18 +8347,20 @@ function persistHeld(
     since: entry.since,
     daemonMachineId: entry.daemonMachineId,
     ...(entry.machine !== null ? { machine: entry.machine } : {}),
+    identity: entry.identity,
     maybeSent: entry.maybeSent || inFlight !== undefined,
     maybeSentUnkeyed: entry.maybeSentUnkeyed || (inFlight !== undefined && !inFlight.deduplicates),
     status,
     ...(entry.steer ? { steer: true, observedTurn: entry.observedTurn ?? null } : {}),
   });
-  if (stored || memoryOnlySaid) return;
+  if (stored || memoryOnlySaid) return stored;
   memoryOnlySaid = true;
   pushToast({
     variant: "info",
     title: i18n.t("shell:composerToasts.memoryOnly.title"),
     description: i18n.t("shell:composerToasts.memoryOnly.description"),
   });
+  return false;
 }
 
 /** Whether the person was told that this device refuses to store replies; once is enough. */
@@ -8636,13 +8711,31 @@ async function pumpOutbox(
         keepUnsent(entry, "uncertain");
         continue;
       }
-      // The daemon that computer's own connection reached, from its hello.
-      const reached = sliceFor(machine)?.daemonMachineId ?? null;
-      if (entry.daemonMachineId && reached && reached !== entry.daemonMachineId) {
+      if (!reachesItsComputer(entry)) {
         // That way in now reaches another daemon, which has no such thread.
         report(entry, "queued");
         keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
         continue;
+      }
+      // This daemon takes a repeat as a second message, and every window that
+      // read the stored copy has the reply: one of them may send it. What the
+      // person asks for now is this window's, once the copy says that it left.
+      if (entry.held && !deduplicates && !entry.claimed) {
+        const isMarked = entry.pressed && persistHeld(entry, "waiting", { deduplicates });
+        if (!isMarked) {
+          const claim = await claimToSend(entry);
+          if (generation !== outboxGeneration) return;
+          // Discarded meanwhile.
+          if (!outbox.includes(entry)) continue;
+          if (claim === "mine") entry.claimed = true;
+          else if (claim === "none") keepUnsent(entry, "gaveUp");
+          else if (heldReplyIsOver(entry.host, threadId, entry.clientMessageId)) {
+            dequeue(entry);
+            patchPending(machine, threadId, entry.localId, null);
+          } else keepUnsent(entry, "uncertain");
+          // The connection may be another one by now.
+          continue;
+        }
       }
       // A daemon that names its own item ids leaves equal text as the only
       // way to match the transcript row to this one.
@@ -8742,6 +8835,9 @@ async function pumpOutbox(
           if (!attempt.neverSent) {
             entry.maybeSent = true;
             if (!deduplicates) entry.maybeSentUnkeyed = true;
+          } else if (entry.claimed) {
+            entry.claimed = false;
+            void unclaimReply(entry.clientMessageId);
           }
           report(entry, "queued");
           persistHeld(entry, "waiting");
@@ -8755,11 +8851,28 @@ async function pumpOutbox(
   }
 }
 
+/**
+ * Whether this window may send a waiting reply by itself. `none` where that
+ * cannot be known: storage refuses, or does not answer.
+ */
+function claimToSend(entry: OutboxEntry): Promise<"mine" | "taken" | "none"> {
+  return Promise.race([
+    claimReply(entry.clientMessageId).then(
+      (isMine) => (isMine ? ("mine" as const) : ("taken" as const)),
+      () => "none" as const,
+    ),
+    pause(REPLY_CLAIM_WAIT_MS).then(() => "none" as const),
+  ]);
+}
+
 /** Puts one message in its thread's outbox and starts working through it. */
 function enqueueSend(entry: OutboxEntry): void {
   persistHeld(entry, "waiting");
   outbox.push(entry);
+  // Only until the pump waits for anything: it runs on its own from then on.
+  entry.pressed = true;
   void pumpOutbox(entry.machine, entry.threadId, entry.steer);
+  entry.pressed = false;
 }
 
 /** Says the outbox is full; the message itself stays where it is. */
@@ -8859,6 +8972,7 @@ export async function sendMessage(
     observedTurn,
     since: Date.now(),
     daemonMachineId: slice.daemonMachineId,
+    identity: identityOf(machine),
     maybeSent: false,
     maybeSentUnkeyed: false,
     host: slice.threads[threadId]?.host ?? "",
@@ -8923,10 +9037,13 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     // A new id has never been sent anywhere.
     maybeSent: fresh ? false : entry.maybeSent,
     maybeSentUnkeyed: fresh ? false : entry.maybeSentUnkeyed,
+    claimed: fresh ? false : entry.claimed === true,
     steer: false,
     observedTurn: undefined,
     since: Date.now(),
     daemonMachineId: sliceFor(machine)?.daemonMachineId ?? entry.daemonMachineId,
+    // The person asks for it on the computer they look at now.
+    identity: identityOf(machine),
     held: true,
   });
   return true;
@@ -8935,16 +9052,26 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
 /** A reply that did not reach its computer, for offering its words elsewhere. */
 export type UndeliveredReply = { id: string; text: string; at: string };
 
-/** What the person sent to `computer` and it has not taken, oldest first. */
-export function undeliveredReplies(computer: MachineKey): UndeliveredReply[] {
-  return heldFor(computer)
+/**
+ * What the person sent to `computer` and it has not taken, oldest first. `target`
+ * is what its data is kept under: a pairing's name alone is also the next one's.
+ */
+export function undeliveredReplies(
+  computer: MachineKey,
+  target: string = keptDataTarget(computer),
+): UndeliveredReply[] {
+  return heldFor(computer, target)
     .sort((a, b) => a.since - b.since)
     .map(({ localId, text, at }) => ({ id: localId, text, at }));
 }
 
 /** Throws away one of {@link undeliveredReplies}: the person asked. */
-export function discardUndeliveredReply(computer: MachineKey, id: string): void {
-  const entry = heldFor(computer).find((each) => each.localId === id);
+export function discardUndeliveredReply(
+  computer: MachineKey,
+  id: string,
+  target: string = keptDataTarget(computer),
+): void {
+  const entry = heldFor(computer, target).find((each) => each.localId === id);
   if (!entry) return;
   dequeue(entry);
   unsent.delete(id);
@@ -8952,11 +9079,12 @@ export function discardUndeliveredReply(computer: MachineKey, id: string): void 
   patchPending(entry.machine, entry.threadId, id, null);
 }
 
-function heldFor(computer: MachineKey): OutboxEntry[] {
+function heldFor(computer: MachineKey, target: string): OutboxEntry[] {
   const key = computer === getState().focus ? null : computer;
-  return [...outbox, ...unsent.values()].filter(
-    ({ held, machine }) => held && (machine === computer || (key === null && machine === null)),
-  );
+  return [...outbox, ...unsent.values()].filter(({ held, machine, identity }) => {
+    if (!held || identity.target !== null) return held && identity.target === target;
+    return machine === computer || (key === null && machine === null);
+  });
 }
 
 /** Removes a Not sent message the person no longer wants (ADR-093). */
@@ -9090,6 +9218,11 @@ function takeBackHeld(tries: number): void {
         since:
           reply.status === "waiting" && reply.since + OUTBOX_GIVE_UP_MS <= now ? now : reply.since,
         daemonMachineId: reply.daemonMachineId,
+        // An account's computer is named by its key already.
+        identity: reply.identity ?? {
+          target: machine !== null && machineIdOf(machine) ? machine : null,
+          hostKey: null,
+        },
         maybeSent: reply.maybeSent,
         maybeSentUnkeyed: reply.maybeSentUnkeyed,
         host,

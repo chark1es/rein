@@ -124,12 +124,17 @@ export class Fence {
    * Forgets computers: deletes the rows `decide` names, and gives each name a
    * new generation in the same transaction. One that another tab gave it since
    * this one reached it does as well. The next pass reads it again.
+   *
+   * With `asked`, only while the account is the one it was asked under: the
+   * generations a {@link take} gave then.
    */
   async forget(
     decide: (rows: readonly CacheRow[]) => Pick<CacheChange, "drop"> & { names: readonly string[] },
+    asked?: Generations,
   ): Promise<void> {
     let forgotten: readonly string[] = [];
     await this.backend.change(this.store, (rows) => {
+      if (asked && !allows(rows, asked)) return null;
       const { names, drop = [] } = decide(rows);
       forgotten = names;
       const put = [...new Set(names)].flatMap((name) => {

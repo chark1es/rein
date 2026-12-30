@@ -3,7 +3,12 @@ import type { IBufferLine, ILink, ILinkProvider, Terminal } from "@xterm/xterm";
 import { previewLinkOpens } from "@/features/preview/previewLink";
 import { isLocalLink, openLocalLink } from "@/lib/browserLinks";
 import type { ReinClient } from "@/lib/client/client";
-import { isWindowsDrivePath, parseLocalRef, workspaceRelative } from "@/lib/fileRefs";
+import {
+  isWindowsDrivePath,
+  type LocalRef,
+  parseLocalRef,
+  workspaceRelative,
+} from "@/lib/fileRefs";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { openInIde } from "@/lib/store/appStore";
 
@@ -43,16 +48,43 @@ export type FileMention = {
  */
 const MENTIONS: readonly RegExp[] = [
   // src/a.ts:12:5, C:\src\a.rs:12
-  /((?:\b[A-Za-z]:[\\/])?[^\s"'`<>|*?:]+):(\d+)(?::\d+)?/g,
-  // src/a.ts(12,5)
-  /((?:\b[A-Za-z]:[\\/])?[^\s"'`<>|*?:()]+)\((\d+)(?:,\d+)?\)/g,
+  /((?:\b[A-Za-z]:[\\/])?[^\s"'`<>|*:]+):(\d+)(?::\d+)?/g,
+  // src/a.ts(12,5), and app/(shop)/a(1).ts(12,5)
+  /((?:\b[A-Za-z]:[\\/])?[^\s"'`<>|*:]+)\((\d+)(?:,\d+)?\)(?!\w|[.\\/-]\w)/g,
   // File "src/a.py", line 12
   /File "([^"]+)", line (\d+)/g,
 ];
 
+/**
+ * The file a path in the output names, or null for an address and the like. It
+ * stands there as it is: `#`, `?` and `%20` are part of a name here, where in a
+ * Markdown link they are not.
+ */
+function terminalRef(path: string): LocalRef | null {
+  const ref = parseLocalRef(path.replace(/[#?%]/g, "_"));
+  return ref && { ...ref, path };
+}
+
+/**
+ * `at run (src/a.ts:1:2)`, `[src/a.ts:3]`: what opens before the path and
+ * closes after the line is not part of it. `app/[id]/(shop)` closes its own.
+ */
+function insideBrackets(written: string): string {
+  let closed = 0;
+  for (let index = written.length - 1; index >= 0; index -= 1) {
+    const sign = written[index] ?? "";
+    if (")]}".includes(sign)) closed += 1;
+    else if ("([{".includes(sign)) {
+      if (closed === 0) return written.slice(index + 1);
+      closed -= 1;
+    }
+  }
+  return written;
+}
+
 /** A place in a file under the workspace, whose name may have spaces. Bounded: prose goes on. */
 const BELOW_ROOT =
-  /^([\\/][^"'`<>|*?:\t]{0,300}?[^\s"'`<>|*?:])(?::(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\))(?!\w|\.\w)/;
+  /^([\\/][^"'`<>|*:\t]{0,300}?[^\s"'`<>|*:])(?::(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\))(?!\w|[.\\/-]\w)/;
 
 /**
  * Positions written as a full path with spaces in it, which the patterns above
@@ -88,13 +120,11 @@ export function fileMentions(text: string, workspace = ""): FileMention[] {
   for (const pattern of MENTIONS) {
     for (const match of text.matchAll(pattern)) {
       const written = match[1] ?? "";
-      // `at run (src/a.ts:1:2)`, `[src/a.ts:3]`: what opens before the path
-      // and closes after the line is not part of it.
-      const path = written.replace(/^.*[([{](?=[^)\]}]*$)/, "");
+      const path = insideBrackets(written);
       const line = Number.parseInt(match[2] ?? "", 10);
       // A version, a time or an address with a port.
       if (!line || /^[\d.]*$/.test(path)) continue;
-      if (!parseLocalRef(path)) continue;
+      if (!terminalRef(path)) continue;
       const start = match.index + (written.length - path.length);
       const length = match[0].length - (written.length - path.length);
       const within = spaced.find(
@@ -188,7 +218,7 @@ export function terminalFileLinks(
   };
 
   const linkFor = async (mention: FileMention, places: Place[]): Promise<ILink | null> => {
-    const ref = parseLocalRef(mention.path);
+    const ref = terminalRef(mention.path);
     const path = ref ? workspaceRelative(ref, where.workspace) : null;
     const start = places[mention.start];
     const end = places[mention.start + mention.length - 1];

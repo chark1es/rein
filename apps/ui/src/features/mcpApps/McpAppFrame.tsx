@@ -489,6 +489,8 @@ export default function McpAppFrame({
           ref={frame}
           className="q-mcp-app-frame"
           data-waiting={waiting || undefined}
+          // Not there for the keyboard and a screen reader either.
+          inert={waiting}
           title={title === null ? t("mcpApp.title", { server }) : t("page.title", { title })}
           sandbox={APP_SANDBOX}
           allow={appAllowAttribute(state.doc.permissions) || undefined}

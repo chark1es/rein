@@ -174,7 +174,7 @@ export function MoveNotesDialog({ open, onClose }: { open: boolean; onClose: () 
     }
     let live = true;
     setNotes(null);
-    loadProjectNotes(from)
+    loadProjectNotes(from, () => !live)
       .then((loaded) => {
         if (!live) return;
         setNotes(loaded);

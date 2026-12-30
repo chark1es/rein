@@ -18,6 +18,7 @@ function read(name: string): string {
 function halves(name: string): [string, string] {
   const [base, phone, ...more] = read(name).split(PHONE_PASS);
   if (base === undefined || phone === undefined || more.length > 0) {
+    // i18n-ignore-next-line: only a test sees it
     throw new Error(`${name}.css needs exactly one "${PHONE_PASS}"`);
   }
   return [base, phone];

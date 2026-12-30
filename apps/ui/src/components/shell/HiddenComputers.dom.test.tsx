@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { drafts } from "@/lib/drafts";
 import { ensureNamespaces } from "@/lib/i18n";
+import { pushStash, readStashes, stashKey } from "@/lib/promptStash";
+import { approvalDrafts, formDrafts, queuedEdits } from "@/lib/sideDrafts";
 import { getState, store } from "@/lib/store/appStore";
 import { createKeptWork, resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
 import {
@@ -10,6 +12,7 @@ import {
   noteAccepted,
   noteLeft,
   noteRefusal,
+  noteReplaced,
   REFUSED_KEEP_MS,
 } from "@/lib/store/refusals";
 import { fakeIndexedDb } from "@/test/indexedDb";
@@ -100,6 +103,60 @@ describe("a computer that refuses this device (ADR-297)", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Discard" })[0] as HTMLElement);
     await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(1));
     vi.unstubAllGlobals();
+  });
+
+  it("offers every other kind of words, and discards the one asked for", async () => {
+    const answer = ["host_orion", "t_1", "approval_1"];
+    const queued = ["host_orion", "t_1"];
+    const side = ["side-reply", "host_orion", "t_2"];
+    const pull = ["open-pr", "github:repo", "host_orion", "t_1"];
+    const stash = stashKey("new-thread", "host_orion", "~/code");
+    approvalDrafts.write(answer, {
+      answers: [{ picked: ["q1.o1"], text: "The second one" }],
+      feedback: "",
+    });
+    queuedEdits.write(queued, { messageId: "m", originalText: "Do it", text: "Do it twice" });
+    formDrafts.write(side, { text: "And the tests?" });
+    formDrafts.write(pull, { title: "Fix the race", base: "main" });
+    pushStash(stash, { text: "Later: the docs", attachments: [], references: [], at: 1 });
+    // Another computer's, and what nobody wrote.
+    formDrafts.write(["side-reply", "host_nova", "t_9"], { text: "for nova" });
+    approvalDrafts.write(["host_orion", "t_3", "approval_2"], {
+      answers: [{ picked: ["q1.o1"], text: "" }],
+      feedback: "",
+    });
+    noteRefusal(ORION, about);
+    render(<HiddenComputers />);
+    fireEvent.click(await screen.findByRole("button", { name: "5 unsent" }));
+    for (const text of ["The second one", "Do it twice", "And the tests?", "Fix the race"]) {
+      expect(await screen.findByText(text)).toBeTruthy();
+    }
+    expect(screen.getByText("Stashed prompt")).toBeTruthy();
+
+    for (let left = 4; left >= 0; left -= 1) {
+      fireEvent.click(screen.getAllByRole("button", { name: "Discard" })[0] as HTMLElement);
+      await waitFor(() => expect(screen.queryAllByRole("listitem")).toHaveLength(left));
+    }
+    expect([approvalDrafts.read(answer), queuedEdits.read(queued)]).toEqual([null, null]);
+    expect([formDrafts.read(side), formDrafts.read(pull)]).toEqual([null, null]);
+    expect(readStashes(stash)).toEqual([]);
+    expect(formDrafts.read(["side-reply", "host_nova", "t_9"])).toEqual({ text: "for nova" });
+    formDrafts.write(["side-reply", "host_nova", "t_9"], null);
+    approvalDrafts.write(["host_orion", "t_3", "approval_2"], null);
+  });
+
+  it("offers a draft whose pairing was replaced, until that computer is paired again", async () => {
+    drafts.writeThreadDraft("host_orion", "t_1", "Use the other API");
+    drafts.flush();
+    const { container } = render(<HiddenComputers />);
+    act(() => noteReplaced("paired:key_a", about));
+    expect(container.textContent).toContain("orion was replaced by another pairing");
+    // The account's list says nothing about it.
+    act(() => noteLeft(() => false));
+    fireEvent.click(screen.getByRole("button", { name: "1 unsent" }));
+    expect(await screen.findByText(/or pair with orion again/)).toBeTruthy();
+    act(() => endRefusals((target) => target === "paired:key_a"));
+    expect(container.textContent).toBe("");
   });
 
   it("names one that left the account only while something for it is unsent", async () => {

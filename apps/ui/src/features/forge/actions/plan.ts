@@ -17,6 +17,16 @@ const ASKS_FIRST: ReadonlySet<ForgePrActionKind> = new Set([
   "approve_workflows",
 ]);
 
+/**
+ * What merges, now or by itself later. The daemon refuses these while it cannot
+ * read every review, so they wait for that here, too.
+ */
+export const NEEDS_REVIEWS: ReadonlySet<ForgePrActionKind> = new Set([
+  "merge",
+  "enable_auto_merge",
+  "join_merge_queue",
+]);
+
 /** The merge-side control in the page's header. */
 export type PrPrimary =
   /** Pick a method and merge, now or once the checks pass. */
