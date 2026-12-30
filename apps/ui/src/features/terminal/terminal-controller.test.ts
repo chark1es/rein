@@ -2114,6 +2114,38 @@ describe("terminal controller query replies", () => {
       controller.dispose();
     });
 
+    it.each(["single", "first", "partial", "still busy", "older"])(
+      "interrupts a blocked paste without sending Enter or waiting for an ack (%s)",
+      async (stage) => {
+        vi.useFakeTimers();
+        const sent: BinaryFrame[] = [];
+        const { client, link } = linkedClient(sent);
+        client.terminalPaste = stage !== "older";
+        client.terminalPasteAck = stage !== "older";
+        const { controller, term } = await startController(sent, 0, { client });
+        const partial = stage === "partial" || stage === "still busy";
+        link.refuse = () => (partial && !sent.length ? null : new Error("window is full"));
+        controller.paste(stage === "single" ? "cmd" : "x".repeat(INPUT_CHUNK_BYTES + 1));
+        term.input("\r");
+        if (stage !== "still busy") link.refuse = null;
+        term.input("\x03");
+        if (stage === "still busy") {
+          expect(sent).toHaveLength(1);
+          link.refuse = null;
+          await vi.advanceTimersByTimeAsync(50);
+        }
+        expect(sent.map((frame) => frame.seq % 16)).toEqual(partial ? [2, 8, 0] : [0]);
+        if (partial) expect(sent[1]?.seq).toBe((sent[0] as BinaryFrame).seq + 6);
+        expect(sent.map(payload).slice(Number(partial))).toEqual(partial ? ["", "\x03"] : ["\x03"]);
+        await vi.advanceTimersByTimeAsync(21_000);
+        term.input("z");
+        expect(sent.map(payload).slice(Number(partial))).toEqual(
+          partial ? ["", "\x03", "z"] : ["\x03", "z"],
+        );
+        controller.dispose();
+      },
+    );
+
     it("aborts a negotiated paste without sending a second plain end marker", async () => {
       vi.useFakeTimers();
       const sent: BinaryFrame[] = [];

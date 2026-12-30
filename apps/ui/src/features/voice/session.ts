@@ -375,10 +375,16 @@ async function stillChosen(
       return !out.over;
     }
     const { message, hint } = clientProto("conflict", "dictationDestinationChanged");
-    out.fail({ kind: "host", message, hint, recording });
+    out.fail({ kind: "host", message, hint, recording, conflict: true });
   } catch (error) {
-    const { message, hint } = toProtoError(error);
-    out.fail({ kind: "host", message, hint: hint ?? null, recording });
+    const { code, message, hint } = toProtoError(error);
+    out.fail({
+      kind: "host",
+      message,
+      hint: hint ?? null,
+      recording,
+      conflict: code === "conflict",
+    });
   }
   return false;
 }

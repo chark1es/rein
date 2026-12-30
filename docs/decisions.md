@@ -22913,14 +22913,16 @@ cannot show a completed question the program is still waiting on.
   through the clipboard read and confirmation. An empty clipboard releases it. Drop it on
   cancellation, ten seconds without a clipboard result, refusal, loss of the viewer or 20 seconds
   without confirmation. Ctrl+C discards held typing and interrupts without waiting for either
-  result. It cannot retract bytes already sent. Older daemons receive the previous
-  format, at most one unmarked frame if they cannot assemble parts.
+  result. If the send window is full, remove the queued paste and its following keys and abort
+  any unfinished reservation before sending the interrupt. A complete paste cannot be retracted.
+  Older daemons receive the previous format, at most one unmarked frame if they cannot assemble parts.
 - Remove control characters except tabs and line breaks before xterm adds brackets. Repeat the
   check on the assembled bytes in the daemon, keeping only an outer bracket pair. Older apps
   mark no frames, so the daemon can recognize bracketed pastes but cannot distinguish plain
   text from keyboard input. A closing marker on a full unmarked frame is ambiguous. Refuse
   that transfer. A continuation must fill another frame or finish with a closing marker.
-  Let ordinary keys resume immediately, still refusing text with embedded line breaks.
+  Let ordinary keys and a complete new bracketed paste through immediately. Still refuse an
+  unbracketed tail or unbracketed text with embedded line breaks.
 - The existing VT scan remembers up to 256 completed queries and at most 64 KiB of query bytes.
   It counts answers from the chunk that began the query and takes cursor positions when asked.
   On a gap the daemon can answer cursor and device requests through the same writer and answer
@@ -22928,9 +22930,9 @@ cannot show a completed question the program is still waiting on.
   unfinished tail. It translates their snapshot ordinals back to the original ones. With a
   viewer that cannot name its replies, the single-owner rule still applies. Match each reply
   to one delivered question or palette slot for that viewer, then use the shared answer record
-  to suppress duplicates even after the owner leaves. Keep one alternative answer of at most
-  4 KiB per terminal. On ownership change, wake the writer to recheck that viewer, its grant and
-  the answer record before writing the alternative.
+  to suppress duplicates even after the owner leaves. Keep alternatives for up to 16 distinct
+  queries for five seconds, at most 4 KiB total per terminal. On ownership change, wake the writer
+  to recheck age, viewer, grant and answer record before writing each alternative.
 
 ### Consequences
 

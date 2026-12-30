@@ -118,8 +118,8 @@ export const FAILED_RECORDING_TTL_MS = 10 * 60 * 1000;
 export const MAX_DICTATION_BYTES = 25 * 1024 * 1024;
 
 type FailedRecording = {
-  /** Which recording this is, so a Try again bound to it never sends another. */
-  id: number;
+  /** Only this handle goes into the composer. Keep the audio out of render snapshots. */
+  controls: { id: number; conflict: boolean };
   recording: Blob;
   scope: string;
   /** Which text of that scope it was spoken for: a queued message's id, or null for its draft. */
@@ -154,12 +154,13 @@ export function keepFailedRecording(
   recording: Blob,
   scope: string,
   draft: string | null = null,
+  conflict = false,
 ): number | null {
   dropFailedRecording();
   if (recording.size > MAX_DICTATION_BYTES) return null;
   const id = nextRecordingId++;
   const kept: FailedRecording = {
-    id,
+    controls: { id, conflict },
     recording,
     scope,
     draft,
@@ -176,7 +177,7 @@ export function keepFailedRecording(
 
 /** Names the toast that offers Try again for recording `id`. */
 export function setFailedRecordingToast(id: number, toast: ToastId): void {
-  if (failedRecording?.id === id) failedRecording.toast = toast;
+  if (failedRecording?.controls.id === id) failedRecording.toast = toast;
 }
 
 /**
@@ -186,7 +187,7 @@ export function setFailedRecordingToast(id: number, toast: ToastId): void {
  */
 export function takeFailedRecording(scope: string, id?: number): Blob | null {
   const kept = failedRecording;
-  if (!kept || kept.scope !== scope || (id !== undefined && kept.id !== id)) return null;
+  if (!kept || kept.scope !== scope || (id !== undefined && kept.controls.id !== id)) return null;
   dropFailedRecording();
   return expired(kept) ? null : kept.recording;
 }
@@ -207,7 +208,7 @@ export function dropFailedRecording(scope?: string): void {
 
 /** A conflict can take this recording's owner to Voice settings and back. */
 export function chooseForRecording(id: number): boolean {
-  if (failedRecording?.id !== id || expired(failedRecording)) return false;
+  if (failedRecording?.controls.id !== id || expired(failedRecording)) return false;
   failedRecording.choosing = true;
   return true;
 }
@@ -226,9 +227,9 @@ export function enterRecordingScope(scope: string): void {
   }
   // Strict Mode runs the returning composer's cleanup once during mount.
   // Resume normal cleanup after that pass, only for this recording.
-  const id = failedRecording.id;
+  const id = failedRecording.controls.id;
   queueMicrotask(() => {
-    if (failedRecording?.id === id) failedRecording.choosing = false;
+    if (failedRecording?.controls.id === id) failedRecording.choosing = false;
   });
 }
 
@@ -247,15 +248,15 @@ export function failedRecordingScope(): string | null {
   return kept?.scope ?? null;
 }
 
-/** Whether a recording is kept for `scope` now; re-renders when that changes. */
-export function useKeptRecording(scope: string): boolean {
+/** Bind the composer's actions to the recording it is showing. */
+export function useKeptRecording(scope: string): FailedRecording["controls"] | null {
   return useSyncExternalStore(
     (listener) => {
       keptListeners.add(listener);
       return () => keptListeners.delete(listener);
     },
-    () => failedRecording?.scope === scope,
-    () => false,
+    () => (failedRecording?.scope === scope ? failedRecording.controls : null),
+    () => null,
   );
 }
 

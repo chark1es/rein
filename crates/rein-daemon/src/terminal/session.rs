@@ -1370,7 +1370,7 @@ impl Session {
         None
     }
 
-    /// Keep one small alternative to a legacy owner's unanswered query.
+    /// Keep a bounded set of recent answers to a legacy owner's open queries.
     /// Hold the viewer table through parking so detach either wakes this
     /// reply or happens first and ordinary arbitration can write it now.
     fn defer_legacy_reply(
@@ -1380,7 +1380,12 @@ impl Session {
         position: u64,
         ordinal: u64,
         data: &[u8],
+        deadline: Option<Instant>,
     ) -> bool {
+        let now = Instant::now();
+        if deadline.is_some_and(|limit| now >= limit) {
+            return true;
+        }
         let viewers = lock(&self.viewers);
         if !viewers
             .iter()
@@ -1388,7 +1393,7 @@ impl Session {
         {
             return false;
         }
-        if data.len() <= 4096
+        if data.len() <= FALLBACK_BYTES
             && position != 0
             && position <= viewer.sent_through()
             && viewers
@@ -1397,14 +1402,27 @@ impl Session {
         {
             let answers = lock(&self.answers);
             let mut input = lock(&self.input.state);
-            if input.closed.is_none()
-                && !answers.is_answered(position, ordinal)
-                && input
-                    .fallback
-                    .as_ref()
-                    .is_none_or(|prior| answers.is_answered(prior.position, prior.ordinal))
+            if input.closed.is_some() {
+                return true;
+            }
+            let pending = &mut input.fallbacks;
+            pending.retain(|reply| {
+                reply.deadline > now && !answers.is_answered(reply.position, reply.ordinal)
+            });
+            if !answers.is_answered(position, ordinal)
+                && !pending
+                    .iter()
+                    .any(|reply| reply.position == position && reply.ordinal == ordinal)
             {
-                input.fallback = Some(ReplyFallback {
+                let mut bytes = pending.iter().map(|reply| reply.data.len()).sum::<usize>();
+                while pending.len() >= 16 || bytes + data.len() > FALLBACK_BYTES {
+                    let Some(oldest) = pending.pop_front() else {
+                        break;
+                    };
+                    bytes -= oldest.data.len();
+                }
+                pending.push_back(ReplyFallback {
+                    deadline: deadline.unwrap_or(now + Duration::from_secs(5)),
                     id,
                     owner: Arc::downgrade(viewer),
                     position,
@@ -1447,7 +1465,12 @@ impl Session {
                 writer.write_all(&item.data)?;
                 writer.flush()
             }
-            InputSource::Viewer { id, owner, reply } => {
+            InputSource::Viewer {
+                id,
+                owner,
+                reply,
+                deadline,
+            } => {
                 // Filter after assembly (a control can straddle frames) and
                 // off the connection task. Keys, mouse and replies are raw.
                 let cleaned;
@@ -1471,7 +1494,7 @@ impl Session {
                     reply
                 };
                 if let QueryReply::At { position, ordinal } = reply
-                    && self.defer_legacy_reply(id, &viewer, position, ordinal, data)
+                    && self.defer_legacy_reply(id, &viewer, position, ordinal, data, deadline)
                 {
                     return Ok(());
                 }
@@ -2067,6 +2090,7 @@ impl Session {
         } else {
             self.input.push(InputItem {
                 source: InputSource::Viewer {
+                    deadline: None,
                     id: viewer_id,
                     owner,
                     reply,
@@ -2997,6 +3021,8 @@ enum InputSource {
         owner: Weak<Viewer>,
         /// Which query it answers, if any.
         reply: QueryReply,
+        /// A parked answer must still be fresh when the writer gets to it.
+        deadline: Option<Instant>,
     },
     /// A missed query, still subject to the shared answer record.
     Recovered(u64, u64),
@@ -3064,9 +3090,12 @@ struct Paste {
     deadline: Instant,
 }
 
+const FALLBACK_BYTES: usize = 4096;
+
 /// One already matched answer held separately from the input budget.
 /// Never match a legacy answer to a second query on handoff.
 struct ReplyFallback {
+    deadline: Instant,
     id: ViewerId,
     owner: Weak<Viewer>,
     position: u64,
@@ -3077,7 +3106,7 @@ struct ReplyFallback {
 #[derive(Default)]
 struct InputState {
     items: VecDeque<QueuedInput>,
-    fallback: Option<ReplyFallback>,
+    fallbacks: VecDeque<ReplyFallback>,
     expiry_running: bool,
     /// Length of a possible closing marker at the end of an older
     /// viewer's last frame. A full match is an ambiguous end at a
@@ -3199,6 +3228,7 @@ impl InputState {
             let data = std::mem::take(&mut paste.data);
             self.items[index] = QueuedInput::Frame(InputItem {
                 source: InputSource::Viewer {
+                    deadline: None,
                     id: viewer,
                     owner,
                     reply: QueryReply::Paste {
@@ -3269,6 +3299,7 @@ impl InputQueue {
             id,
             ref owner,
             reply: QueryReply::No,
+            ..
         } = item.source
         {
             // Older clients cut at 32 KiB, backing up by up to three
@@ -3286,14 +3317,17 @@ impl InputQueue {
                 state.legacy.insert(id, PASTE_END.len());
                 return Err(ViewerInputError::Backpressure);
             }
-            // After a complete marker a real continuation must fill a
-            // frame or end in another marker. Let ordinary keys through,
-            // but still refuse a command with embedded line breaks.
+            // A fresh, complete bracket pair can go through the ordinary
+            // paste filter. An unbracketed tail must still be refused.
+            let complete = item.data.starts_with(PASTE_START) && item.data.ends_with(PASTE_END);
             if state.legacy.get(&id) == Some(&PASTE_END.len())
                 && item.data.len() < SHORTEST_FULL_FRAME
-                && !item.data.ends_with(PASTE_END)
+                && (complete || !item.data.ends_with(PASTE_END))
             {
-                if item.data.len() > 1 && item.data.iter().any(|&b| matches!(b, b'\r' | b'\n')) {
+                if !complete
+                    && item.data.len() > 1
+                    && item.data.iter().any(|&b| matches!(b, b'\r' | b'\n'))
+                {
                     return Err(ViewerInputError::Backpressure);
                 }
                 state.legacy.remove(&id);
@@ -3352,27 +3386,25 @@ impl InputQueue {
 
     fn detach_viewer(&self, viewer: ViewerId, handoff: bool) {
         let mut state = lock(&self.state);
-        if state
-            .fallback
-            .as_ref()
-            .is_some_and(|reply| reply.id == viewer)
-        {
-            state.fallback = None;
-        } else if handoff && let Some(reply) = state.fallback.take() {
-            // Wake even an idle writer. It checks the original attachment,
-            // grant and shared answer record again before writing.
-            state.bytes += reply.data.len();
-            state.items.push_front(QueuedInput::Frame(InputItem {
-                source: InputSource::Viewer {
-                    id: reply.id,
-                    owner: reply.owner,
-                    reply: QueryReply::At {
-                        position: reply.position,
-                        ordinal: reply.ordinal,
+        state.fallbacks.retain(|reply| reply.id != viewer);
+        if handoff {
+            // Wake even an idle writer. Recheck expiry, attachment, grant
+            // and the shared answer record in original arrival order.
+            while let Some(reply) = state.fallbacks.pop_back() {
+                state.bytes += reply.data.len();
+                state.items.push_front(QueuedInput::Frame(InputItem {
+                    source: InputSource::Viewer {
+                        deadline: Some(reply.deadline),
+                        id: reply.id,
+                        owner: reply.owner,
+                        reply: QueryReply::At {
+                            position: reply.position,
+                            ordinal: reply.ordinal,
+                        },
                     },
-                },
-                data: reply.data,
-            }));
+                    data: reply.data,
+                }));
+            }
             self.ready.notify_one();
         }
         state.legacy.remove(&viewer);
@@ -3429,7 +3461,7 @@ impl InputQueue {
         let mut state = lock(&self.state);
         state.closed.get_or_insert_with(|| reason.to_owned());
         state.items.clear();
-        state.fallback = None;
+        state.fallbacks.clear();
         state.bytes = 0;
         drop(state);
         self.ready.notify_all();
@@ -5488,13 +5520,20 @@ mod tests {
     }
 
     #[test]
-    fn a_full_legacy_end_does_not_consume_the_next_key() {
+    fn a_full_legacy_end_does_not_consume_the_next_key_or_complete_paste() {
         for bytes in 32765..=32768 {
-            for key in [b"k".as_slice(), b"\r", b"\x1b[A", "試".as_bytes()] {
+            for key in [
+                b"k".as_slice(),
+                b"\r",
+                b"\x1b[A",
+                "試".as_bytes(),
+                b"\x1b[200~echo ok\r\x1b[201~",
+            ] {
                 let queue = InputQueue::default();
                 let send = |data: &[u8]| {
                     queue.push(InputItem {
                         source: InputSource::Viewer {
+                            deadline: None,
                             id: 1,
                             owner: Weak::new(),
                             reply: QueryReply::No,
@@ -5519,6 +5558,7 @@ mod tests {
         let send = |data: &[u8]| {
             queue.push(InputItem {
                 source: InputSource::Viewer {
+                    deadline: None,
                     id: 1,
                     owner: Weak::new(),
                     reply: QueryReply::No,
@@ -5544,6 +5584,7 @@ mod tests {
             let send = |data: &[u8]| {
                 queue.push(InputItem {
                     source: InputSource::Viewer {
+                        deadline: None,
                         id: 1,
                         owner: Weak::new(),
                         reply: QueryReply::No,
@@ -5751,6 +5792,36 @@ mod tests {
             .unwrap();
         session.write_viewer_input(2, b"?", QueryReply::No).unwrap();
         wait_for_bytes(&written, b"\x1b[1;1R\x1b]4;2;rgb:0/0/0\x1b\\!\x1b[1;2Rred?").await;
+    }
+
+    #[test]
+    fn an_expired_reply_does_not_reach_the_prompt_or_exclude_later_answers() {
+        let session = output_session();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let writer = recording_writer(&written);
+        for id in [1, 2] {
+            session.add_viewer(id, 80, 24, id == 2, attached_viewer(1).0);
+        }
+        let drain = || {
+            while !lock(&session.input.state).items.is_empty() {
+                let item = session.input.next().unwrap();
+                let bytes = item.data.len();
+                session.write_queued(&writer, item).unwrap();
+                session.input.done(bytes);
+            }
+        };
+        session.write_viewer_input(1, b"owner", at(1, 0)).unwrap();
+        for (ordinal, data) in [(1, "old"), (2, "second"), (3, "third")] {
+            session
+                .write_viewer_input(2, data.as_bytes(), at(1, ordinal))
+                .unwrap();
+        }
+        drain();
+        assert_eq!(&*lock(&written), b"owner");
+        lock(&session.input.state).fallbacks[0].deadline = Instant::now();
+        session.remove_viewer(1);
+        drain();
+        assert_eq!(&*lock(&written), b"ownersecondthird");
     }
 
     #[test]
