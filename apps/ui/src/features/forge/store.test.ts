@@ -466,7 +466,7 @@ describe("check actions", () => {
   });
 
   test("Re-run failed is ready, idle or unsupported with the daemon's reason", () => {
-    expect(rerunAction(gitHubChecks)).toEqual({ kind: "ready" });
+    expect(rerunAction(gitHubChecks)).toEqual({ kind: "ready", head: null });
     expect(rerunAction({ ...gitHubChecks, failed: 0 })).toEqual({
       kind: "nothing",
       reason: "No checks failed",
