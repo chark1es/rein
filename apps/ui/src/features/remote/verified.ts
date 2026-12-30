@@ -19,7 +19,11 @@
  *   marked as begun; it is never seeded again (`seedVerified`).
  * - This device being revoked empties it, still begun.
  * - The demo (ADR-069) never writes it.
+ * - A tab left open across another tab's sign-out changes only its own copy:
+ *   the stored set is the next account's by then (ADR-321).
  */
+
+import { signedOutElsewhere } from "@/lib/store/cache/instance";
 
 const VERIFIED_KEY = "rein.remote.verified";
 
@@ -113,7 +117,7 @@ if (typeof window !== "undefined") {
 function write(next: VerifiedMachines): void {
   current = next;
   try {
-    storage()?.setItem(VERIFIED_KEY, JSON.stringify(next));
+    if (!signedOutElsewhere()) storage()?.setItem(VERIFIED_KEY, JSON.stringify(next));
   } catch {
     // A locked-down webview keeps the set for this page load.
   }

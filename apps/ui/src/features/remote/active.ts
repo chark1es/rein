@@ -10,9 +10,14 @@
  * through {@link onActiveRemoteChange}, so a write from anywhere (boot's
  * launch links, a hand-off on Add a computer, a pick) reaches both, and the
  * Add screen, the Hosts page and the transport never disagree.
+ *
+ * Every tab shares it. One left open across another tab's sign-out goes on with
+ * a copy of its own ({@link staleActive}) and leaves the stored one alone, which
+ * is the next account's by then (ADR-321).
  */
 
 import { kindForEndpoint, normalizeSecureUrl, type PathConfig } from "@/lib/client/secure";
+import { signedOutElsewhere } from "@/lib/store/cache/instance";
 
 const ACTIVE_KEY = "rein.remote.active";
 
@@ -38,7 +43,11 @@ function storage(): Storage | null {
   }
 }
 
+/** What this tab uses since another one signed this device out; never stored. */
+let staleActive: ActiveRemote | null = null;
+
 export function readActiveRemote(): ActiveRemote | null {
+  if (signedOutElsewhere()) return staleActive;
   const raw = storage()?.getItem(ACTIVE_KEY);
   if (!raw) return null;
   try {
@@ -78,10 +87,14 @@ function announce(active: ActiveRemote | null): void {
 }
 
 export function writeActiveRemote(active: ActiveRemote): void {
-  try {
-    storage()?.setItem(ACTIVE_KEY, JSON.stringify(active));
-  } catch {
-    // A locked-down webview still connects for this page load.
+  if (signedOutElsewhere()) {
+    staleActive = active;
+  } else {
+    try {
+      storage()?.setItem(ACTIVE_KEY, JSON.stringify(active));
+    } catch {
+      // A locked-down webview still connects for this page load.
+    }
   }
   known.set(active.machineId, active);
   announce(active);
@@ -147,8 +160,9 @@ export function forgetRemoteDescriptors(): void {
 }
 
 export function clearActiveRemote(): void {
+  staleActive = null;
   try {
-    storage()?.removeItem(ACTIVE_KEY);
+    if (!signedOutElsewhere()) storage()?.removeItem(ACTIVE_KEY);
   } catch {
     // Ignore.
   }

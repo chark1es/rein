@@ -22225,7 +22225,8 @@ state and back, and at launch showed one computer out of several.
 - **A refusal hides, it never deletes.** A refusal is sent before the connection is encrypted, so anyone on the
   way can fake "device was revoked", and daemons also send it for a loss of access that passes. Any refusal
   ("revoked", "not paired", a refused hello) takes the computer's threads, images and kept work off the screen at
-  once, stops their use and says why. `keptDataAccess(computer)` (`lib/store/refusals.ts`) is the one place that
+  once, stops their use and says why. What it sent and is not on screen yet goes as well: an event that waits for its
+  frame, a list or a queue answered at that moment, and whatever comes later on that connection. `keptDataAccess(computer)` (`lib/store/refusals.ts`) is the one place that
   decides what may be done with anything kept per computer: `use`, `hide` or `delete`. "Handshake failed", `Busy`
   and any reason this engine does not know are failed connections: tried again, with no other meaning.
 - **What deletes is authenticated, or the person's.** That is the account's own answer over TLS that the
@@ -22249,7 +22250,8 @@ state and back, and at launch showed one computer out of several.
   generation, and every write checks that generation inside its own transaction, so neither a tab left open nor
   a write already under way puts anything back. A computer removed here ends its own writes the same way
   (ADR-309). A mark in `localStorage` tells the other tabs, which then keep
-  no thread, image or resume ticket until they are loaded again. This device lists the computers it keeps a
+  no thread, image, resume ticket or computer of the account until they are loaded again: such a tab goes on
+  with a copy of its own, and neither writes nor clears what the next account stores. This device lists the computers it keeps a
   ticket for, because a keychain cannot be listed and a switched-off computer is in no other list.
 - **A computer restored from a backup is read from the start.** Its journal ends below what this device has
   read, so reads under way end, and no cursor or row from before counts.

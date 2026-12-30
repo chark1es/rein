@@ -10,6 +10,7 @@
  * The list is kept in this device's storage and forgotten at sign-out.
  */
 import { useSyncExternalStore } from "react";
+import { signedOutElsewhere } from "@/lib/store/cache/instance";
 
 const KEY = "rein.machines.removed";
 
@@ -39,6 +40,8 @@ const listeners = new Set<() => void>();
 function write(next: ReadonlySet<string>): void {
   removed = next;
   try {
+    // Another tab signed this device out: the stored list is the next account's.
+    if (signedOutElsewhere()) return;
     if (next.size === 0) storage()?.removeItem(KEY);
     else storage()?.setItem(KEY, JSON.stringify([...next]));
   } catch {
