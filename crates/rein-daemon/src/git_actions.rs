@@ -679,6 +679,7 @@ pub(crate) fn check_target(
         )));
     }
     if let Some(remote) = &expect.push_remote {
+        validate_remote(remote)?;
         let now = push_remote(workspace, &expect.branch).ok();
         if now.as_deref() != Some(remote.as_str()) {
             return Err(GitActionError::Conflict(format!(
@@ -1766,6 +1767,11 @@ impl RemotePin {
             GitActionError::Conflict("Git could not confirm a single push destination. Check the remote addresses before trying again.".into())
         })?;
         Ok(Self { fetch, push })
+    }
+
+    pub(crate) fn verify_push(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
+        refuse_mirror(workspace, remote)?;
+        self.verify(workspace, remote)
     }
 
     pub(crate) fn after_push(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
@@ -2876,10 +2882,11 @@ fn choose_remote(
     ] {
         if let Some(remote) = value {
             if remotes.contains(&remote) {
+                validate_remote(&remote)?;
                 return Ok(remote);
             }
             return Err(GitActionError::InvalidRequest(format!(
-                "{key} is {remote}, which is not a remote of this workspace; rein pushes only to a named remote"
+                "{key} must name a remote of this workspace"
             )));
         }
     }
@@ -2901,11 +2908,30 @@ fn choose_remote(
         0 => Err(GitActionError::InvalidRequest(
             "the workspace has no git remote to push to".into(),
         )),
-        _ => Err(GitActionError::InvalidRequest(format!(
-            "the workspace has several remotes and none is origin; rein will not guess which to push to ({})",
-            remotes.join(", ")
-        ))),
+        _ => Err(GitActionError::InvalidRequest(
+            "the workspace has several remotes and none is origin. Choose a push remote in Git configuration.".into()
+        )),
     }
+}
+
+fn config_bool(workspace: &Path, key: &str) -> Result<bool, GitActionError> {
+    optional_answer(
+        workspace,
+        &["config", "--bool", "--get", key],
+        STATUS_TIMEOUT,
+    )
+    .map(|answer| answer.as_deref() == Some("true"))
+    .map_err(|_| GitActionError::Git("Git could not read the push settings.".into()))
+}
+
+fn refuse_mirror(workspace: &Path, remote: &str) -> Result<(), GitActionError> {
+    if config_bool(workspace, &format!("remote.{remote}.mirror"))? {
+        return Err(GitActionError::Conflict(
+            "This remote is configured as a mirror. Choose a remote that accepts a single branch."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// A config value as set. Only Git's missing-key exit means unset. Unlike
@@ -2913,7 +2939,7 @@ fn choose_remote(
 /// instead of being read as unset.
 fn raw_config(workspace: &Path, key: &str) -> Result<Option<String>, GitActionError> {
     optional_answer(workspace, &["config", "--get", key], STATUS_TIMEOUT)
-        .map_err(GitActionError::Git)
+        .map_err(|_| GitActionError::Git("Git could not read the push settings.".into()))
 }
 
 /// Whether a push to `remote` should set the branch's upstream.
@@ -2969,6 +2995,7 @@ fn remote_is_up_to_date(
     branch: &str,
     limit: Duration,
 ) -> Result<bool, GitActionError> {
+    refuse_mirror(workspace, remote)?;
     let args = dry_run_push_args(branch, remote);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
@@ -3016,8 +3043,8 @@ fn push_args(branch: &str, remote: &str, head: &str) -> Vec<String> {
 /// push still runs it. `--recurse-submodules=no` is here for the same reason:
 /// with `push.recurseSubmodules=on-demand` a dry run otherwise pushes
 /// unpublished submodule commits for real, and the submodule's own pre-push
-/// hook runs even though this command asks not to verify. The real push keeps
-/// whatever recursion the repository configured.
+/// hook runs even though this command asks not to verify. The real push
+/// checks unpublished submodules when recursion is configured.
 fn dry_run_push_args(branch: &str, remote: &str) -> Vec<String> {
     let mut args = push_command_args(branch, remote);
     args.insert(3, "--dry-run".to_owned());
@@ -3034,6 +3061,7 @@ fn push_command_args(branch: &str, remote: &str) -> Vec<String> {
         "push.default=nothing".to_owned(),
         "push".to_owned(),
         "--porcelain".to_owned(),
+        "--no-follow-tags".to_owned(),
         "--".to_owned(),
         remote.to_owned(),
         format!("refs/heads/{branch}:refs/heads/{branch}"),
@@ -3155,14 +3183,7 @@ fn push_pinned(
         return Err(target_changed());
     }
     let head = target.head.as_deref().ok_or_else(target_changed)?;
-    let publish = Publish::prepare(
-        workspace,
-        &remote,
-        &destination,
-        &branch,
-        head,
-        expect.is_some(),
-    )?;
+    let publish = Publish::prepare(workspace, &remote, &destination, &branch, head)?;
     ensure_commit_target(workspace, &target, &budget, "push")?;
     publish.run(PUSH_TIMEOUT)?;
     let tracking_failed =
@@ -4099,14 +4120,7 @@ fn push_pr_checked(
     // As for every push: never re-point an upstream on another remote, and
     // nothing to do when it already names the pushed branch.
     let set_upstream = should_set_upstream(workspace, branch, remote, true)?;
-    let publish = Publish::prepare(
-        workspace,
-        remote,
-        &destination,
-        branch,
-        &head,
-        expect.is_some(),
-    )?;
+    let publish = Publish::prepare(workspace, remote, &destination, branch, &head)?;
     unchanged()?;
     publish.run(pr_push_budget(&deadline))?;
     if set_upstream {
@@ -4154,10 +4168,14 @@ fn validate_branch(branch: &str) -> Result<(), GitActionError> {
 
 /// Validates one remote name before it is passed to git as an argument.
 fn validate_remote(remote: &str) -> Result<(), GitActionError> {
-    if remote.is_empty() || remote.starts_with('-') || remote.chars().any(char::is_control) {
-        return Err(GitActionError::InvalidRequest(format!(
-            "{remote:?} is not a git remote rein will push to"
-        )));
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.contains(':')
+        || remote.chars().any(char::is_control)
+    {
+        return Err(GitActionError::InvalidRequest(
+            "Choose a named Git remote.".into(),
+        ));
     }
     Ok(())
 }

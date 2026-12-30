@@ -1418,7 +1418,7 @@ fn run_network_read_with_ssh(
 /// dropped transfer would resolve its branch again (an agent may have moved
 /// it meanwhile), run the pre-push hook again, and could publish a commit
 /// nobody asked to push; the caller reports the uncertain outcome instead.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run_network_once(
     dir: &Path,
     args: &[&str],

@@ -755,7 +755,9 @@ mod tests {
 
     fn binary(outbound: Outbound) -> BinaryFrame {
         match outbound {
-            Outbound::Binary(bytes) => BinaryFrame::decode(&bytes).unwrap(),
+            Outbound::Screen(bytes, _) | Outbound::Binary(bytes) => {
+                BinaryFrame::decode(&bytes).unwrap()
+            }
             Outbound::TunnelAck(ack) => BinaryFrame::decode(&ack.frame()).unwrap(),
             Outbound::Text(text) | Outbound::Bulk(text) | Outbound::Reply { text, .. } => {
                 panic!("expected binary, got {text}")
@@ -769,7 +771,8 @@ mod tests {
                 ServerFrame::TunnelClosed { reason, .. } => reason,
                 other => panic!("expected tunnel_closed, got {other:?}"),
             },
-            Outbound::Binary(_)
+            Outbound::Screen(..)
+            | Outbound::Binary(_)
             | Outbound::TunnelAck(_)
             | Outbound::Bulk(_)
             | Outbound::Reply { .. } => {
@@ -948,7 +951,8 @@ mod tests {
             .unwrap();
         loop {
             match next_frame(&mut rx).await {
-                Outbound::Binary(_)
+                Outbound::Screen(..)
+                | Outbound::Binary(_)
                 | Outbound::TunnelAck(_)
                 | Outbound::Bulk(_)
                 | Outbound::Reply { .. } => continue,
@@ -1266,7 +1270,8 @@ mod tests {
     async fn close_reason(rx: &mut mpsc::Receiver<Outbound>) -> TunnelCloseReason {
         loop {
             match next_frame(rx).await {
-                Outbound::Binary(_)
+                Outbound::Screen(..)
+                | Outbound::Binary(_)
                 | Outbound::TunnelAck(_)
                 | Outbound::Bulk(_)
                 | Outbound::Reply { .. } => continue,
@@ -1548,7 +1553,8 @@ mod tests {
                     }
                     other => panic!("unexpected {other:?}"),
                 },
-                Outbound::Binary(_)
+                Outbound::Screen(..)
+                | Outbound::Binary(_)
                 | Outbound::TunnelAck(_)
                 | Outbound::Bulk(_)
                 | Outbound::Reply { .. } => continue,

@@ -1513,7 +1513,12 @@ impl Sink<Message> for SecureSocket {
 /// A request's authority, rechecked after waits. Never capture the writer's
 /// sender here: an item in its own queue would keep the socket alive.
 #[derive(Clone)]
-pub struct Permission(Arc<dyn Fn() -> Result<(), ProtoError> + Send + Sync>);
+pub struct Permission(Arc<GrantCheck>);
+
+struct GrantCheck {
+    check: Box<dyn Fn() -> Result<(), ProtoError> + Send + Sync>,
+    changes: Option<watch::Receiver<u64>>,
+}
 
 tokio::task_local! {
     static REQUEST_PERMISSION: Option<Permission>;
@@ -1559,11 +1564,50 @@ pub(crate) async fn checked_task<T>(
 
 impl Permission {
     pub(crate) fn new(check: impl Fn() -> Result<(), ProtoError> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(check))
+        Self(Arc::new(GrantCheck {
+            check: Box::new(check),
+            changes: None,
+        }))
+    }
+
+    fn stream(
+        changes: watch::Receiver<u64>,
+        check: impl Fn() -> Result<(), ProtoError> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(GrantCheck {
+            check: Box::new(check),
+            changes: Some(changes),
+        }))
     }
 
     pub(crate) fn check(&self) -> Result<(), ProtoError> {
-        (self.0)()
+        (self.0.check)()
+    }
+}
+
+/// Release even an idle or credit-starved watch as soon as it loses its scope.
+pub(crate) async fn while_authorized(
+    permission: Option<Permission>,
+    work: impl Future<Output = ()>,
+) {
+    let Some(grant) = permission else {
+        return work.await;
+    };
+    let revoked = async {
+        let mut updates = grant.0.changes.clone();
+        while grant.check().is_ok() {
+            let Some(changes) = &mut updates else {
+                return std::future::pending::<()>().await;
+            };
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = revoked => {},
+        _ = checked_task(Some(grant.clone()),work) => {},
     }
 }
 
@@ -1583,6 +1627,8 @@ pub enum Outbound {
     Text(String),
     /// A framed binary message (PTY output, snapshot, blob chunk or ack).
     Binary(Vec<u8>),
+    /// A screen frame that can lose permission in the writer queue.
+    Screen(Vec<u8>, Permission),
     /// A preview tunnel's ack, built when the writer sends it (ADR-205).
     TunnelAck(Arc<TunnelAck>),
     /// A JSON frame the daemon composed in bulk: a thread page, the thread
@@ -1607,7 +1653,17 @@ pub enum Outbound {
 }
 
 impl Outbound {
+    pub(crate) fn for_watch(self) -> Self {
+        self.guarded(current_permission())
+    }
+
     fn guarded(self, permission: Option<Permission>) -> Self {
+        if let Self::Binary(bytes) = self {
+            return match permission {
+                Some(grant) => Self::Screen(bytes, grant),
+                None => Self::Binary(bytes),
+            };
+        }
         if permission.is_none() {
             return self;
         }
@@ -1706,7 +1762,7 @@ struct Connection {
     /// Who opened this session, for the remote audit trail.
     origin: SessionOrigin,
     /// One filesystem watcher subscription per requested workspace.
-    watches: HashMap<String, JoinHandle<()>>,
+    watches: HashMap<String, oneshot::Sender<()>>,
     reads: reads::Work,
     git_view: handlers::git_actions::View,
     /// Workspace searches still forwarding results, by search id. Ending a
@@ -2576,7 +2632,8 @@ impl Connection {
     /// socket and keep pushing into a queue nobody reads; a search would walk
     /// the rest of its workspace for nobody.
     fn stop_watches(&mut self) {
-        for (_, handle) in self.watches.drain().chain(self.searches.drain()) {
+        self.watches.clear();
+        for (_, handle) in self.searches.drain() {
             handle.abort();
         }
         self.downloads.abort_all();
@@ -2700,6 +2757,156 @@ impl Connection {
         Ok(assembled)
     }
 
+    // Install the cancellation handle on the ordered lane before starting
+    // recursive setup. Neither late success nor failure can replace a newer watch.
+    fn start_watch(&mut self, id: u64, size: usize, body: ClientRequest) -> Option<String> {
+        let gate = match reads::Gate::new(self, &body) {
+            Ok(gate) => gate,
+            Err(error) => return Some(error_frame(id, error)),
+        };
+        let saved = match self.reads.after_saves(id, size, &body, &gate) {
+            Ok(saved) => saved,
+            Err(frame) => return Some(frame),
+        };
+        let ClientRequest::FsWatch {
+            host,
+            workspace,
+            paths,
+            batch,
+        } = body
+        else {
+            unreachable!()
+        };
+        if let Some(error) = self.local_host_error(&host) {
+            return Some(error_frame(id, error));
+        }
+        self.watches.retain(|_, watch| !watch.is_closed());
+        if self.watches.len() >= 32 && !self.watches.contains_key(&workspace) {
+            return Some(reads::busy(id));
+        }
+        let (keep, mut cancelled) = oneshot::channel();
+        self.watches.insert(workspace.clone(), keep);
+        let fs = self.state.fs.clone();
+        let tx = self.tx.clone();
+        let seq = self.last_seq.load(Ordering::Relaxed);
+        let limit = self.frame_limit();
+        tokio::spawn(async move {
+            let permits = saved.await;
+            let setup = async {
+                gate.ready().await?;
+                fs_block(fs.clone(), move |fs| {
+                    // A cancelled spawn_blocking keeps its permit until it exits.
+                    let _permits = permits;
+                    fs.watch(&workspace)
+                })
+                .await
+            };
+            let watched = tokio::select! {
+                biased;
+                _=&mut cancelled => Err(ProtoError::plain(ProtoErrorCode::Conflict,"the watch was cancelled during setup")),
+                result=setup=>result,
+            };
+            let (root, lease) = match watched {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = gate.answer(id, error_frame(id, error)).await;
+                    return;
+                }
+            };
+            let event_workspace = root.display().to_string();
+            let mut rx = fs.subscribe();
+            let reply = response_frame(
+                id,
+                ResponseBody::FsWatching {
+                    workspace: event_workspace.clone(),
+                    paths: paths.clone(),
+                },
+                limit,
+            );
+            if gate.answer(id, reply).await.is_err() {
+                return;
+            }
+            let permission = gate.stream_permission();
+            drop(gate);
+            let filter = paths;
+            let _lease = lease;
+            let forward = while_authorized(permission, async move {
+                let accept = |change: &crate::fs::FsChange| {
+                    change.workspace == root
+                        && (filter.is_empty()
+                            || filter.iter().any(|path| {
+                                change.path == *path || change.path.starts_with(&format!("{path}/"))
+                            }))
+                };
+                if batch {
+                    // One event per ~100 ms, each path once, and a
+                    // rescan when changes were lost (ADR-209).
+                    while let Some(changes) = crate::fs::watcher::next_batch(
+                        &mut rx,
+                        accept,
+                        crate::fs::watcher::BATCH_WINDOW,
+                    )
+                    .await
+                    {
+                        let frame = ServerFrame::Event {
+                            seq,
+                            event: Event::FsChangedBatch {
+                                workspace: event_workspace.clone(),
+                                changes: changes.changes,
+                                rescan: changes.rescan,
+                                at: chrono::Utc::now(),
+                            },
+                        };
+                        let Ok(text) = serde_json::to_string(&frame) else {
+                            continue;
+                        };
+                        if tx.send(Outbound::Text(text).for_watch()).await.is_err() {
+                            break;
+                        }
+                    }
+                    return;
+                }
+                loop {
+                    let change = match rx.recv().await {
+                        Ok(change) => change,
+                        // Events are hints: a burst that overran the
+                        // channel loses some, never the watch. (An
+                        // older client cannot be told; a batched
+                        // watch gets a rescan.)
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if !accept(&change) {
+                        continue;
+                    }
+                    let frame = ServerFrame::Event {
+                        seq,
+                        event: Event::FsChanged {
+                            workspace: event_workspace.clone(),
+                            path: change.path,
+                            change: change.change,
+                            at: chrono::Utc::now(),
+                        },
+                    };
+                    let Ok(text) = serde_json::to_string(&frame) else {
+                        continue;
+                    };
+                    if tx.send(Outbound::Text(text).for_watch()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::select! {
+                biased;
+                _=cancelled=>{},
+                _=forward=>{},
+            }
+        });
+        None
+    }
+
     async fn handle_frame(&mut self, text: &str) -> Option<String> {
         let mut timer = crate::telemetry::RequestTimer::start();
         // Keep the full request dispatcher out of every caller's future,
@@ -2783,6 +2990,9 @@ impl Connection {
         {
             return Some(refused(timer, id, error));
         }
+        if matches!(body, ClientRequest::FsWatch { .. }) {
+            return self.start_watch(id, text.len(), body);
+        }
         if reads::deferred(&body) {
             return self.after_saves(id, text.len(), body);
         }
@@ -2797,7 +3007,16 @@ impl Connection {
                 Ok(gate) => gate,
                 Err(error) => return Some(refused(timer, id, error)),
             };
-            REQUEST_PERMISSION.sync_scope(gate.permission(), || {
+            let permission = match &body {
+                ClientRequest::Devices {
+                    request: rein_protocol::DevicesRequest::Watch { .. },
+                }
+                | ClientRequest::ServerBrowser {
+                    request: rein_protocol::ServerBrowserRequest::Watch { .. },
+                } => gate.stream_permission(),
+                _ => gate.permission(),
+            };
+            REQUEST_PERMISSION.sync_scope(permission, || {
                 // A dev-server watch waits for a scan, and a tunnel for a dial
                 // (ADR-158); answer them from their own task.
                 if handlers::local_servers::defers_reply(&body) {
@@ -3693,124 +3912,9 @@ impl Connection {
                     }
                     Ok(ResponseBody::Ack)
                 }
-                ClientRequest::FsWatch {
-                    host,
-                    workspace,
-                    paths,
-                    batch,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let requested = workspace.clone();
-                    let watched = tokio::task::spawn_blocking(move || fs.watch(&requested)).await;
-                    let (root, lease) = match watched {
-                        Ok(Ok(value)) => value,
-                        Ok(Err(error)) => return Some(refused(timer, id, error.into_proto())),
-                        Err(error) => {
-                            return Some(refused(
-                                timer,
-                                id,
-                                ProtoError::plain(
-                                    ProtoErrorCode::Internal,
-                                    format!("watcher task failed: {error}"),
-                                ),
-                            ));
-                        }
-                    };
-                    let canonical = root.display().to_string();
-                    let mut rx = self.state.fs.subscribe();
-                    let tx = self.tx.clone();
-                    let seq = self.last_seq.load(Ordering::Relaxed);
-                    let filter = paths.clone();
-                    let event_workspace = canonical.clone();
-                    if let Some(previous) = self.watches.remove(&workspace) {
-                        previous.abort();
-                    }
-                    let handle = tokio::spawn(async move {
-                        // The task owns the lease: FsUnwatch, a replacing
-                        // FsWatch and the connection's close abort it, and the
-                        // last lease stops the watcher (ADR-123).
-                        let _lease = lease;
-                        let accept = |change: &crate::fs::FsChange| {
-                            change.workspace == root
-                                && (filter.is_empty()
-                                    || filter.iter().any(|path| {
-                                        change.path == *path
-                                            || change.path.starts_with(&format!("{path}/"))
-                                    }))
-                        };
-                        if batch {
-                            // One event per ~100 ms, each path once, and a
-                            // rescan when changes were lost (ADR-209).
-                            while let Some(changes) = crate::fs::watcher::next_batch(
-                                &mut rx,
-                                accept,
-                                crate::fs::watcher::BATCH_WINDOW,
-                            )
-                            .await
-                            {
-                                let frame = ServerFrame::Event {
-                                    seq,
-                                    event: Event::FsChangedBatch {
-                                        workspace: event_workspace.clone(),
-                                        changes: changes.changes,
-                                        rescan: changes.rescan,
-                                        at: chrono::Utc::now(),
-                                    },
-                                };
-                                let Ok(text) = serde_json::to_string(&frame) else {
-                                    continue;
-                                };
-                                if tx.send(Outbound::Text(text)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            return;
-                        }
-                        loop {
-                            let change = match rx.recv().await {
-                                Ok(change) => change,
-                                // Events are hints: a burst that overran the
-                                // channel loses some, never the watch. (An
-                                // older client cannot be told; a batched
-                                // watch gets a rescan.)
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                    continue;
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                            };
-                            if !accept(&change) {
-                                continue;
-                            }
-                            let frame = ServerFrame::Event {
-                                seq,
-                                event: Event::FsChanged {
-                                    workspace: event_workspace.clone(),
-                                    path: change.path,
-                                    change: change.change,
-                                    at: chrono::Utc::now(),
-                                },
-                            };
-                            let Ok(text) = serde_json::to_string(&frame) else {
-                                continue;
-                            };
-                            if tx.send(Outbound::Text(text)).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    self.watches.insert(workspace, handle);
-                    Ok(ResponseBody::FsWatching {
-                        workspace: canonical,
-                        paths,
-                    })
-                }
+                ClientRequest::FsWatch { .. } => unreachable!("registered before dispatch"),
                 ClientRequest::FsUnwatch { workspace } => {
-                    if let Some(handle) = self.watches.remove(&workspace) {
-                        handle.abort();
-                    }
+                    self.watches.remove(&workspace);
                     Ok(ResponseBody::Ack)
                 }
                 ClientRequest::BeginUpload {
@@ -4616,7 +4720,8 @@ where
             }
             Ok(())
         }
-        Outbound::Binary(bytes) => {
+        Outbound::Screen(_, grant) if grant.check().is_err() => Ok(()),
+        Outbound::Screen(bytes, _) | Outbound::Binary(bytes) => {
             tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Binary(bytes.into())))
                 .await
                 .map_err(|_| ())?
@@ -6502,11 +6607,7 @@ mod tests {
         connection.downloads.spawn(std::future::pending());
         connection.blob_sends.spawn(std::future::pending());
         let (watching, watch_ended) = oneshot::channel::<()>();
-        let watch = tokio::spawn(async move {
-            let _watching = watching;
-            std::future::pending::<()>().await;
-        });
-        connection.watches.insert("workspace".into(), watch);
+        connection.watches.insert("workspace".into(), watching);
         let (searching, search_ended) = oneshot::channel::<()>();
         let search = tokio::spawn(async move {
             let _searching = searching;
@@ -6516,7 +6617,7 @@ mod tests {
 
         let connection = run_ping(connection, 0).await;
         assert_eq!(connection.downloads.len(), 1);
-        assert!(!connection.watches["workspace"].is_finished());
+        assert!(!connection.watches["workspace"].is_closed());
         assert!(!connection.searches["search"].is_finished());
         let old = connection.page_queue.paired().expect("a paired queue");
         assert!(matches!(old.check_engine(), Err(SecureError::Replaced)));
@@ -8425,6 +8526,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn losing_control_stops_idle_screen_watches_and_discards_queued_stills() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let key = [74; 32];
+        conn.origin = SessionOrigin::secure(key);
+        for body in [
+            ClientRequest::Devices {
+                request: rein_protocol::DevicesRequest::Watch {
+                    device_id: "phone".into(),
+                },
+            },
+            ClientRequest::ServerBrowser {
+                request: rein_protocol::ServerBrowserRequest::Watch { tab: "page".into() },
+            },
+        ] {
+            let grant = |scope| {
+                state
+                    .devices
+                    .insert_scoped("viewer", key, vec![scope])
+                    .unwrap()
+            };
+            grant(body.required_scope());
+            let permission = reads::Gate::new(&conn, &body).unwrap().stream_permission();
+            let (ready, started) = oneshot::channel();
+            let watch = tokio::spawn(while_authorized(permission, async move {
+                let _ = ready.send(Outbound::Binary(vec![1]).for_watch());
+                std::future::pending::<()>().await;
+            }));
+            let queued = started.await.unwrap();
+            grant(rein_protocol::PairScope::View);
+            tokio::time::timeout(Duration::from_secs(2), watch)
+                .await
+                .unwrap()
+                .unwrap();
+            let recording = RecordingSink::default();
+            let (mut sink, _stream) = futures::StreamExt::split(recording.clone());
+            write_outbound(&mut sink, queued, true, None).await.unwrap();
+            assert!(recording.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn a_guarded_broadcast_still_chunks_and_checks_each_fragment() {
         let recording = RecordingSink::default();
         let (mut sink, _stream) = futures::StreamExt::split(recording.clone());
@@ -8481,6 +8624,32 @@ mod tests {
             write_outbound(&mut sink, item, false, None).await.unwrap();
         }
         assert!(recording.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_start_survives_engine_replacement_but_not_grant_removal() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let body: ClientRequest = serde_json::from_value(json!({
+            "type":"create_thread","host":"host_replay_test","harness":"codex",
+            "workspace_path":"/work","prompt":"start","model":"model","attachments":[],
+            "start_id":"recorded"
+        }))
+        .unwrap();
+        let key = [61; 32];
+        state
+            .devices
+            .insert_scoped("recorded", key, vec![body.required_scope()])
+            .unwrap();
+        conn.origin = SessionOrigin::secure(key);
+        let gate = reads::Gate::new(&conn, &body).unwrap();
+        let work = gate.work_permission(&body).unwrap();
+        conn.reads.cancel();
+        assert!(gate.check().is_err());
+        assert!(gate.permission().unwrap().check().is_err());
+        work.check().unwrap();
+        state.devices.remove_key(&key).1.unwrap();
+        assert!(work.check().is_err());
     }
 
     #[tokio::test]
@@ -8878,21 +9047,19 @@ mod tests {
             }
         };
 
-        let (mut first, _first_rx) = replay_connection(&state, 64);
-        let (mut second, _second_rx) = replay_connection(&state, 64);
-        // The first connection watches twice; the second replaces nothing.
+        let (mut first, mut first_rx) = replay_connection(&state, 64);
+        let (mut second, mut second_rx) = replay_connection(&state, 64);
+        // Registration returns to the ordered lane before the answer.
         for id in [1, 2] {
-            let answer = first
-                .handle_frame(&frame(id, watch()))
-                .await
-                .expect("an answer");
-            assert!(answer.contains("fs_watching"), "{answer}");
+            assert!(first.handle_frame(&frame(id, watch())).await.is_none());
+            assert!(
+                matches!(within("first watch",first_rx.recv()).await,Some(Outbound::Text(text)) if text.contains("fs_watching"))
+            );
         }
-        let answer = second
-            .handle_frame(&frame(3, watch()))
-            .await
-            .expect("an answer");
-        assert!(answer.contains("fs_watching"), "{answer}");
+        assert!(second.handle_frame(&frame(3, watch())).await.is_none());
+        assert!(
+            matches!(within("second watch",second_rx.recv()).await, Some(Outbound::Text(text)) if text.contains("fs_watching"))
+        );
         assert_eq!(state.fs.watched_roots(), 1, "one watcher for the root");
 
         first
@@ -8914,6 +9081,45 @@ mod tests {
         // The socket closes without an FsUnwatch.
         second.stop_watches();
         assert!(roots_become(0).await, "the watcher outlived every watch");
+    }
+
+    #[tokio::test]
+    async fn removing_files_stops_an_idle_workspace_watch() {
+        let (data, state, _) = replay_fixture().await;
+        let workspace = state
+            .fs
+            .allow_root(data.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let (mut conn, mut rx) = replay_connection(&state, 4);
+        let key = [59; 32];
+        let body = ClientRequest::FsWatch {
+            host: rein_protocol::HostId::new("host_replay_test"),
+            workspace: workspace.clone(),
+            paths: Vec::new(),
+            batch: false,
+        };
+        state
+            .devices
+            .insert_scoped("watch", key, vec![body.required_scope()])
+            .unwrap();
+        conn.origin = SessionOrigin::secure(key);
+        let frame = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
+        assert!(conn.handle_frame(&frame).await.is_none());
+        assert!(
+            matches!(within("watch",rx.recv()).await, Some(Outbound::Reply{text,..}) if text.contains("fs_watching"))
+        );
+        state
+            .devices
+            .insert_scoped("watch", key, vec![rein_protocol::PairScope::View])
+            .unwrap();
+        within(
+            "watch shutdown",
+            conn.watches.get_mut(&workspace).unwrap().closed(),
+        )
+        .await;
+        assert_eq!(state.fs.watched_roots(), 0);
     }
 
     /// A watch that asks for batches gets `fs_changed_batch` events with each
@@ -8940,8 +9146,10 @@ mod tests {
             },
         })
         .expect("frame");
-        let answer = connection.handle_frame(&watch).await.expect("an answer");
-        assert!(answer.contains("fs_watching"), "{answer}");
+        assert!(connection.handle_frame(&watch).await.is_none());
+        assert!(
+            matches!(within("batch watch",rx.recv()).await, Some(Outbound::Text(text)) if text.contains("fs_watching"))
+        );
 
         let mut seen = std::collections::HashSet::new();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -9728,7 +9936,10 @@ mod tests {
                         seqs.push(seq);
                     }
                 }
-                Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Reply { .. } => {}
+                Outbound::Binary(_)
+                | Outbound::Screen(..)
+                | Outbound::TunnelAck(_)
+                | Outbound::Reply { .. } => {}
             }
         }
         assert_eq!(seqs, ((base + 1)..=base + 30).collect::<Vec<_>>());

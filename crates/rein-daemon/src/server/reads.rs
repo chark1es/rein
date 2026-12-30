@@ -422,8 +422,63 @@ impl Gate {
         })
     }
 
+    // A viewer can live for hours. Keep only the registry and the session
+    // token here: retaining AppState would keep the viewer itself alive.
+    pub(super) fn stream_permission(&self) -> Option<Permission> {
+        if !self.origin.is_remote() && self.tx.paired.is_none() {
+            return None;
+        }
+        let devices = self.state.devices.clone();
+        let changes = devices.grant_changes();
+        let version = changes.clone();
+        let seen = AtomicU64::new(u64::MAX);
+        let generation = self.generation.clone();
+        let paired = self.tx.paired.clone();
+        let origin = self.origin.clone();
+        let scope = self.scope;
+        let permission = Permission::stream(changes, move || {
+            if !matches!(generation.has_changed(), Ok(false))
+                || paired.as_ref().is_some_and(|s| s.check_engine().is_err())
+            {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::Forbidden,
+                    "this session has ended",
+                ));
+            }
+            // Drop the watch read lock before looking up scopes. The registry
+            // bumps the version while holding its entries write lock.
+            let current = *version.borrow();
+            if seen.load(Ordering::Acquire) != current {
+                crate::remote::authorize_scope(&devices, &origin, scope)?;
+                seen.store(current, Ordering::Release);
+            }
+            Ok(())
+        });
+        Some(permission)
+    }
+
     // Local requests without an account have no revocable credentials.
     pub(super) fn permission(&self) -> Option<Permission> {
+        self.permission_for(false)
+    }
+
+    // An idempotent start runs once for all its callers (ADR-062). A new
+    // engine can join the start, but cannot receive the old engine's reply.
+    pub(super) fn work_permission(&self, body: &ClientRequest) -> Option<Permission> {
+        let create = match body {
+            ClientRequest::StartOnPullRequest { thread, .. } => thread.as_ref(),
+            other => other,
+        };
+        self.permission_for(matches!(
+            create,
+            ClientRequest::CreateThread {
+                start_id: Some(_),
+                ..
+            }
+        ))
+    }
+
+    fn permission_for(&self, durable_start: bool) -> Option<Permission> {
         if !self.origin.is_remote()
             && self.tx.paired.is_none()
             && matches!(self.account, handlers::forge::Account::None)
@@ -438,8 +493,9 @@ impl Gate {
         let account = self.account.clone();
         let paired = self.tx.paired.clone();
         Some(Permission::new(move || {
-            if !matches!(generation.has_changed(), Ok(false))
-                || paired.as_ref().is_some_and(|s| s.check_engine().is_err())
+            if !durable_start
+                && (!matches!(generation.has_changed(), Ok(false))
+                    || paired.as_ref().is_some_and(|s| s.check_engine().is_err()))
             {
                 return Err(ProtoError::plain(
                     ProtoErrorCode::Forbidden,
@@ -617,6 +673,7 @@ impl Connection {
         let viewer = self.viewer_id;
         let view = self.git_view.clone();
         let limit = self.frame_limit();
+        let permission = gate.work_permission(&body);
         // Reserve a settings ticket at admission, before any asynchronous work.
         enum Task {
             Worktree(handlers::worktrees::Deferred),
@@ -634,7 +691,7 @@ impl Connection {
                 _ = cancel.changed() => return,
                 permits = saved => permits,
             };
-            let result = checked_task(gate.permission(), async {
+            let result = checked_task(permission, async {
                 let workspace = gate.ready_workspace().await?;
                 match task {
                     Task::Worktree(deferred) => {

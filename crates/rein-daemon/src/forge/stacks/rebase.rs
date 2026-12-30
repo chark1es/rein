@@ -480,7 +480,9 @@ impl Git<'_> {
             return Err(refused("the restack took too long"));
         }
         // `Err` is a push nobody saw the end of.
-        self.pin.verify(self.dir, self.remote).map_err(refused)?;
+        self.pin
+            .verify_push(self.dir, self.remote)
+            .map_err(refused)?;
         crate::server::check_effect().map_err(|e| refused(e.message))?;
         let output = git::run_raw_command_with_input(&mut command, None, limit);
         let verified = self.pin.after_push(self.dir, self.remote);
