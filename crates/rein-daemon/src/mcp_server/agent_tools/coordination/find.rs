@@ -52,6 +52,14 @@ struct ListArgs {
     include_archived: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
+    after: Option<ListCursor>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListCursor {
+    last_activity: chrono::DateTime<chrono::Utc>,
+    thread_id: ThreadId,
 }
 
 #[derive(Deserialize)]
@@ -203,7 +211,13 @@ impl AgentToolsProvider {
         let args: ListArgs = parse_args(args)?;
         self.check_machine(args.machine.as_deref())?;
         let limit = checked_limit(args.limit, MAX_LIMIT)?;
+        // Older calls used an offset. New local pages resume strictly
+        // after the last row shown, even if it has since left the list.
         let offset = args.offset.unwrap_or(0);
+        if args.after.is_some() && offset != 0 {
+            return Err(ToolError::invalid("pass either after or offset"));
+        }
+        let mut last = Value::Null;
         let project = match trimmed(args.project.as_deref()) {
             Some(wanted) => Some(self.project_named(wanted).await?),
             None => None,
@@ -213,6 +227,13 @@ impl AgentToolsProvider {
         let mut passed = 0usize;
         let mut more = false;
         for summary in self.top_level_threads(project.as_ref()).await {
+            if args.after.as_ref().is_some_and(|key| {
+                summary.last_activity > key.last_activity
+                    || (summary.last_activity == key.last_activity
+                        && summary.thread_id.as_str() <= key.thread_id.as_str())
+            }) {
+                continue;
+            }
             // An archived thread's section reads Settled, but it answers to
             // its own switch.
             let left_out = if summary.lifecycle.archived_at.is_some() {
@@ -241,6 +262,7 @@ impl AgentToolsProvider {
                 more = true;
                 break;
             }
+            last = json!({"last_activity": summary.last_activity,"thread_id": summary.thread_id});
             let mut row = self.brief(&summary);
             if current {
                 row["current"] = json!(true);
@@ -287,9 +309,8 @@ impl AgentToolsProvider {
         );
         let mut answer = json!({"threads": rows, "projects": projects, "machines": machines});
         if more {
-            let next = offset + limit;
-            answer["next"] = json!({"offset": next});
-            lines.push(format!("More threads: pass offset {next}."));
+            answer["next"] = json!({"after": last});
+            lines.push(format!("For more threads pass after {last}."));
         }
         if lines.is_empty() {
             lines.push("No threads match.".to_owned());

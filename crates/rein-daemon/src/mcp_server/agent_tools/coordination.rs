@@ -125,7 +125,10 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
                     "include_settled": {"type": "boolean", "default": true},
                     "include_archived": {"type": "boolean", "default": false, "description": "Also list archived threads; those have `archived_at`."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": find::MAX_LIMIT, "default": find::DEFAULT_LIMIT},
-                    "offset": {"type": "integer", "minimum": 0, "default": 0}
+                    "offset": {"type": "integer", "minimum": 0, "default": 0},
+                    "after": {"type": "object", "description": "Pass next.after from the previous local page with the same filters.",
+                        "properties": {"last_activity": {"type":"string"}, "thread_id": {"type":"string"}},
+                        "required":["last_activity","thread_id"],"additionalProperties":false}
                 },
                 "additionalProperties": false
             }),

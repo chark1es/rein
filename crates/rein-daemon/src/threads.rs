@@ -19116,7 +19116,11 @@ impl ThreadManager {
             let threads = self.inner.threads.lock().await;
             summaries.retain(|summary| threads.contains_key(summary.thread_id.as_str()));
         }
-        summaries.sort_by_key(|left| std::cmp::Reverse(left.last_activity));
+        summaries.sort_by(|a, b| {
+            b.last_activity
+                .cmp(&a.last_activity)
+                .then_with(|| a.thread_id.as_str().cmp(b.thread_id.as_str()))
+        });
         summaries
     }
 
