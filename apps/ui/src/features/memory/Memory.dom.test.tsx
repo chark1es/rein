@@ -289,6 +289,16 @@ describe("a memory's detail", () => {
     await waitFor(() => expect(getMemoryState().items.mem_02?.body).toContain("cargo fmt"));
   });
 
+  it("never hands the buttons of one note to the next one's", async () => {
+    await turnOn();
+    const view = render(<MemoryPage path="/memory/mem_04" />);
+    await screen.findByRole("heading", { name: "Generated bindings come from the protocol test" });
+    const before = screen.getByRole("button", { name: "Delete" });
+    view.rerender(<MemoryPage path="/memory/mem_05" />);
+    await screen.findByRole("heading", { name: /Relay reconnects/ });
+    expect(screen.getByRole("button", { name: "Delete" })).not.toBe(before);
+  });
+
   it("pins and archives from the header", async () => {
     await turnOn();
     render(<MemoryPage path="/memory/mem_05" />);

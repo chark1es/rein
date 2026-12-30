@@ -23,8 +23,19 @@ function page() {
   row.append(trigger);
   list.append(row);
   const after = button("After");
-  document.body.append(before, list, after);
-  return { before, list, row, trigger, after };
+  const main = document.createElement("main");
+  main.append(before, list, after);
+  document.body.append(main);
+  return { main, before, list, row, trigger, after };
+}
+
+/** The focus is on the part of the page `near` is in, and on no control. */
+function expectPlaceOf(near: HTMLElement) {
+  const active = document.activeElement as HTMLElement;
+  expect(active).not.toBe(document.body);
+  expect(active).not.toBe(near);
+  expect(active.contains(near)).toBe(true);
+  expect(active.matches("button, a, input")).toBe(false);
 }
 
 /** A confirm dialog with focus on its action. */
@@ -39,13 +50,26 @@ function openDialog() {
 }
 
 describe("rememberNeighbours", () => {
-  it("moves focus to the next control when the row goes", async () => {
+  it("never lands on the next row's own button, which may revoke that one", async () => {
+    const { list, row, trigger } = page();
+    const next = document.createElement("li");
+    const revoke = button("Revoke the next");
+    next.append(revoke);
+    list.append(next);
+    trigger.focus();
+    const restore = rememberNeighbours(trigger);
+    row.remove();
+    await restore();
+    expect(document.activeElement).toBe(next);
+  });
+
+  it("keeps the place of the next control when the row goes", async () => {
     const { row, trigger, after } = page();
     trigger.focus();
     const restore = rememberNeighbours(trigger);
     row.remove();
     await restore();
-    expect(document.activeElement).toBe(after);
+    expectPlaceOf(after);
   });
 
   it("finds the next control again when the update remounted it", async () => {
@@ -57,7 +81,7 @@ describe("rememberNeighbours", () => {
     const remounted = button("After");
     after.replaceWith(remounted);
     await restore();
-    expect(document.activeElement).toBe(remounted);
+    expectPlaceOf(remounted);
   });
 
   it("moves on from where a closing dialog fell back to", async () => {
@@ -72,7 +96,7 @@ describe("rememberNeighbours", () => {
     const remounted = button("After");
     after.replaceWith(remounted);
     await restore();
-    expect(document.activeElement).toBe(remounted);
+    expectPlaceOf(remounted);
   });
 
   it("returns focus to a trigger that survived once it is enabled again", async () => {
@@ -110,6 +134,6 @@ describe("rememberNeighbours", () => {
     row.remove();
     after.remove();
     await restore();
-    expect(document.activeElement).toBe(before);
+    expectPlaceOf(before);
   });
 });

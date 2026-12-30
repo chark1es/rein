@@ -32,15 +32,7 @@ const thread = {
 } as unknown as ThreadSummary;
 
 function renderRow(onOpen: () => void) {
-  render(
-    <ThreadRow
-      thread={thread}
-      host={undefined}
-      selected={false}
-      now={Date.parse("2026-01-01T00:01:00Z")}
-      onOpen={onOpen}
-    />,
-  );
+  render(<ThreadRow thread={thread} host={undefined} selected={false} onOpen={onOpen} />);
   return screen.getByRole("option");
 }
 

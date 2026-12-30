@@ -22033,6 +22033,150 @@ update for most of the saving. A record is up to 64 KiB, and a small answer behi
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
 
+## ADR-294: The Changes and Files tabs refresh on purpose and keep what they show
+
+**Status:** Accepted (2026-12-29). Extends ADR-114 and ADR-222.
+
+### Context
+
+The Changes tab read its list and every diff again whenever the thread's summary object changed, which
+is every agent state, tool call and usage report. Each time it emptied the diffs first, so they
+collapsed to skeletons and the scroll place was lost, and it read the list even with another tab open.
+That accident was also the only thing that kept the tab current.
+
+### Decision
+
+1. **A change set is read by ids.** The hook depends on the computer, thread, host, folder and turn, never
+   on the summary object.
+2. **It refreshes when files may have moved:** a tool call ended, the turn ended, the connection came back,
+   or the tab was opened. While a turn runs, reads start at least two seconds apart, one at a time with
+   their diffs, and only while Changes or Files is on screen. Hidden, the tab reads one list per turn for
+   its count and then takes the list the daemon sends with the end of the turn.
+3. **What is shown stays until its replacement lands.** The etags in the list say which files moved, and only
+   those diffs are read. "vs HEAD" reads all of them, because a commit moves every diff and no etag. A
+   refresh that fails leaves the screen as it is, and the next one retries. A diff does not say which
+   bytes it read, so a file changed after its list and changed back before the next would keep the wrong
+   diff. One read while a turn runs is therefore read once more after the turn ends. A diff that carried
+   the etags it was read at would need no such second read.
+4. **A refresh nobody asked for does not switch Revert off.** The plan is still frozen from the list on
+   screen, for its own thread, turn and client, and the daemon still compares each file with the etag
+   shown, so a file that moved since is refused. A first load, or a reload after a revert, still
+   switches Revert off until it lands.
+5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
+   file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
+   IDE (`diffPages.ts`).
+6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes
+   tab and the thread's change-set card. The key holds the etags the list named, but the daemon compares
+   with the file as it is when it reads, so an entry is only something to show: the tab reads its files
+   again behind it, and Revert never uses one. The card trusts one only when no turn ran while it was read.
+7. **The Files tab watches its workspace while it is on screen.** A change reads the open folder it is in,
+   300 ms apart at the least and three folders at a time; a closed folder is forgotten and read when it
+   opens. The last six workspaces' trees are kept in memory, shown at once and read again behind.
+
+### Consequences
+
+- A file changed outside the agent's turn while the tab is open (an edit in another program) shows with
+  the next refresh, not at once.
+- The browser's own find does not see a diff that was never near the view.
+- Between a change and its refresh, a revert can be refused because the file moved. Nothing is lost.
+
+## ADR-295: Nothing in the thread moves by itself, and focus goes where a person is writing
+
+**Status:** accepted. Extends ADR-110, ADR-114, ADR-149, ADR-215 and ADR-258.
+
+### Context
+
+A review of T3 Code's interface work against rein found small movements nobody asked for. The last
+lines of a reply jumped when it ended, because the live line went and the actions and the receipt
+came. A sent message rose a few pixels when it was confirmed. Rows overlapped for a frame when one
+above them grew. A scrollbar drag was undone while a reply streamed, a tool call opened at the end
+left the pointer, and Find pulled the reader back on each flush. Each had its own cause, and each
+could come back with the next line of chrome under a reply.
+
+Typing also went nowhere after opening a thread. The UX guide said that focus moves to the thread's
+header, which the code never did.
+
+### Decision
+
+- **What comes later has its room from the start.** A reply has its foot from the first word, with
+  the live line in it. The receipt has a slot of one line whether or not it says anything. Heights
+  that belong to the same place in time are the same number in the stylesheet, and a Chromium test
+  compares positions.
+- **The virtualizer writes positions itself, as `top`.** `directDomUpdates` moves the rows below a
+  growing one in the resize observer's own frame. Its default is a 3D transform, which gives each row
+  a compositor layer and its text greyscale edges on Windows and Linux, so rein uses `position`.
+  Each row is an isolated stacking context, as the transform made it before.
+- **Following stops on evidence that the reader moved.** After each pin the stream notes where it
+  left the scroller. A place above that, while the end has not moved up, can only be the reader's,
+  so it no longer matters that a stream pins more often than a pin settles. A row the reader opens
+  is growth they asked for, and is not followed.
+- **Finished blocks are kept as `react-markdown`'s own elements,** not as HTML or a syntax tree. The
+  output is then the same by construction. Math blocks are left out: their formulas load separately.
+- **Focus follows a person's own action.** The composer takes it when a press or a key in the last
+  1.5 seconds opened the thread, or when a character is typed with focus nowhere, on devices whose
+  main pointer is fine. Everything that uses the keyboard keeps it. The approve and deny shortcuts
+  work from a composer nothing was written in, since the person may not have put focus there. Once it
+  has held words or a queued message they stop at the composer until another thread is opened, also
+  when it is empty again: approving a command by mistake costs more than a second key press.
+- **A terminal panel is mounted only for the thread it was opened on.** A hidden panel asks the
+  daemon for nothing, so it can never start a shell. Terminals already outlive their panel (ADR-258).
+
+### Consequences
+
+A little empty space shows under a reply while it streams, and under a thread that has nothing to say
+at its end. A turn that ends in a changes card, a notice or an error still grows, since that is new.
+
+Someone who opens a thread with `↵` from the list goes on in the composer. `⌘F6` leads back to the
+list.
+
+A turn is still one row, so a turn with hundreds of replies mounts all of them. Splitting it needs a
+profile first: saved places, Find, the timeline and the turn shortcuts all count rows as turns.
+
+## ADR-296: Thread actions show at the press
+
+**Status:** accepted. Extends ADR-056, ADR-110, ADR-115 and ADR-146.
+
+### Context
+
+Settle, pin, snooze, rename and archive changed the list only when the daemon's new summary arrived, a
+full round trip after the press. On a relay every triage step waited, "settle and next" waited before it
+moved on, and a bulk action moved its rows one round trip at a time. Dragging already showed its result
+early, through one overlay for the whole list.
+
+### Decision
+
+- **A pending patch replaces the drag overlay.** Each computer's copy of the store holds patches by
+  thread (`pendingPatches`). A patch names only the fields its action changes. `threads` stays exactly
+  what the daemon said, so saving, watching and replaying never see a guess. Readers that draw a thread's
+  place, name, group or unread mark go through `shownThreads`, `mergedRows` or `summaryOf`.
+- **A patch ends in one of four ways:** the summary shows the change, the summary changes one of the same
+  fields to something else (the newer word wins), the request is refused, or four seconds pass after the
+  answer with no summary. When the answer is lost, the action may have landed, so the patch waits for the
+  summary too.
+- **Presses on one thread keep their order.** Some requests wait before they go: a bulk action lets a few
+  out at a time, and an Undo follows the answer of what it undoes. Every change of a thread's place, name
+  or group takes its place in that thread's line at the press (`threadTurns.ts`), so a later press never
+  goes past an earlier one, while other threads go side by side. A Stop, a message and the model and
+  permission choices do not use the line: they go straight out, in the order they were pressed.
+- **Nothing shows early where it could be a lie.** The computer must be online, and a settle, archive or
+  snooze the daemon may refuse waits for the answer. A settle that shows early gives way if the agent
+  starts to work, and anything that hides a thread gives way the moment the thread newly needs the person.
+- **"Settle and next" moves on at the press.** A refusal comes back to the thread, unless the person has
+  gone somewhere else, a new-thread draft included. A lost answer is not a refusal.
+- **Undo comes with the action.** It shows the old place at once and sends its requests after the action's
+  own answer. A patch over a field an earlier patch still holds is not judged until that one ends, so an
+  Undo never reads as done before the action it undoes was seen.
+- **Bulk actions show together,** with at most four requests waiting on each computer. Pins carry order
+  keys picked at the press, so the order they land in does not matter. Joining a group still goes one by
+  one, because a group lists its threads in the order they joined.
+- **An ungroup goes by the daemon's join times only.** A join still on its way shows with this device's
+  time, which must never be the cutoff: that thread is taken out by itself once its join is answered.
+
+### Consequences
+
+A row can move and come back when a daemon refuses for a reason its summary does not show. The daemon
+needs no change, and one from before ADR-056 shows its answer as before.
+
 ## ADR-297: The app goes on through a lost link, and opens on what it last knew
 
 **Status:** accepted. Extends ADR-094, ADR-113, ADR-114, ADR-115, ADR-159 and ADR-221.
@@ -22088,3 +22232,95 @@ The merged list still moves once for each computer whose live list differs from 
 order until all have caught up was left out: rows are named relative to the computer in front, so a held list
 can name the wrong thread after a switch, and letting go of it on a touch moves the rows under the finger.
 Settling and snoozing while a computer is offline still fail; queueing them would be a new promise.
+
+## ADR-299: Nothing on screen moves by itself
+
+**Status:** accepted. Extends ADR-072, ADR-102, ADR-114 and ADR-131, and replaces where ADR-092's desktop
+banner is drawn.
+
+### Context
+
+The interface already had the rule that something arriving late must not move what is there. It was
+kept case by case, and the same few shapes kept breaking it: a notice in the page's flow, a label that
+changes its button's width, a dialog growing from its middle, a scrollbar taking its room from centred
+text, a settings group drawn only once its computer had answered. Each moves something a person is
+about to press.
+
+### Decision
+
+- **What arrives by itself floats or takes room nobody reads.** The desktop connection notice and a
+  shared tool's approval join the new-device card in `.q-notice-float`. The thread's two warnings sit
+  over the composer, and the sidebar's under its list. The demo banner stays in the flow: it is there
+  from the start and never leaves. An outage can last and a card covers what is under it, so the
+  connection's card can be put away until the next problem.
+- **One component per recurring shape,** each with a source test that keeps new exceptions out and a list of
+  the files still to do: `SwapLabel` for words that change, `EmptyState` for an empty or failed place,
+  `BusyIcon` for work, `Tip` for what a button says about itself. `SwapLabel` draws the labels it is not
+  showing from an attribute, so the page's text, a screen reader and a test see one label.
+- **Scrollbar room is reserved, then given back.** `scrollbar-gutter` keeps it on both sides of centred
+  content. A stylesheet cannot tell how wide that is, or whether bars overlay, so a hidden scroller
+  measures it into `--scrollbar`, and the column's own gutters shrink by as much. Without that the stream
+  would no longer line up with the composer in a narrow window.
+- **A dialog is held by its top edge,** at the command palette's place. `AlertDialog` stays centred.
+- **A lazy screen loads from state, not by suspending.** React keeps a Suspense fallback on screen for at
+  least 300 ms, so a screen whose code came at once still stood on its skeleton.
+- **One watcher keeps the keyboard's place** (`keepFocus`) instead of over 300 call sites. It acts only on a
+  loss it saw, and any focus or press by the person ends it. It puts the focus on the place the control was
+  in (`focusPlace`), which Enter and Space do nothing to and Tab goes on from. A field or a switch that was
+  only busy gets the focus back, once Enter and Space are each released.
+- **rein never puts the focus on a button that answers for the person.** An element can be drawn again for the
+  next request in a queue, so a focus given back to Approve can approve something never read. The watcher
+  therefore gives nothing back to any button, instead of keeping a list of dangerous ones, which would
+  miss one. A request's card is keyed by the request, a confirmation whose question changes moves the
+  focus to Cancel, and a dialog or a phone sheet opens on Cancel, a field or itself, never on an answer.
+- **A shared tool's approval can be put away unanswered.** It covers the page and hides a native browser page
+  under it, and offline nobody can answer it. It leaves by itself when it runs out. Put away, it waits as
+  one line above the sidebar's footer and still counts as needing the person.
+- **The sweep that proves it** walks the main routes in Chromium with every answer delayed. Routes that may
+  still shift are named in the test, printed and not failed.
+
+### Alternatives
+
+- **Animating the movement.** A slide takes longer than a jump and still carries a button away from the
+  pointer.
+- **Fixed widths for buttons.** Right in one language and wrong in the next.
+- **Giving Save the focus back when it works again,** as the watcher first did. It saves one Tab, and nothing tells
+  a Save from an Approve reused for another request.
+- **`aria-disabled` everywhere instead of a watcher.** It is the better way for new code, but it does not help
+  a control that goes away with its form.
+
+### Consequences
+
+Buttons and the header's state are a little wider at rest than the words they show, most of all where a
+translation is long. A floating card covers part of the page until it is answered or dismissed. On a
+system with classic scrollbars, centred pages lose a bar's width on both sides. WebKit reports no layout
+shifts, so macOS and iOS are covered only by what they share with Chromium.
+
+## ADR-306: Rewritten files keep the lines that survived
+
+**Status:** accepted.
+
+### Context
+
+The review pane and the daemon used the same bounded search for a shortest diff. Replacing
+5,500 lines of a 6,000-line file could exhaust the search and hide all 500 surviving lines.
+A different choice between equally short diffs can also move a hunk a person is reviewing.
+
+### Decision
+
+After matching the ends, try up to 16 edits directly so small changes need no sets. Then
+keep every occurrence of each line found on both sides of the middle. A common subsequence
+cannot use any other line. Run Myers with the existing edit and work limits on those
+candidates. Restore the skipped lines in order between matches, removals before additions.
+The daemon adds their number to the edit distance. Both use the same line keys as before,
+including the final newline.
+
+If the reduced search needs edits and the full distance fits the original budget, the pane
+uses the original search to break ties. When every candidate matches, the pairing is fixed.
+
+### Consequences
+
+An ambiguous diff within the original budget can need a second search. If the candidates
+alone exceed the budget, both sides still count the whole middle as replaced. The shared
+fixture covers both limits. The wire format stays the same. With different versions, a
+file list can report a different total from the IDE bar, which counts the displayed diff.

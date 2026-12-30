@@ -2,7 +2,6 @@ import {
   CheckIcon,
   CircleArrowUpIcon,
   CopyIcon,
-  LoaderCircleIcon,
   MoreHorizontalIcon,
   PencilIcon,
   PlusIcon,
@@ -21,8 +20,10 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { BusyIcon } from "@/components/common/BusyIcon";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
 import { Button } from "@/components/ui/button";
 import {
@@ -43,6 +44,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
+import { Tip } from "@/components/ui/tooltip";
 import { frontSkip, useReachInputs } from "@/features/remote/machineReach";
 import { useRemote } from "@/features/remote/remoteStore";
 import { storeGeneration } from "@/features/settingsScope/perComputer";
@@ -169,20 +171,21 @@ function UpdateAdvisory({ row, source }: { row: HarnessVersionInfo; source: RowS
 
   return (
     <Popover>
-      <PopoverTrigger
-        className="q-btn ghost q-harness-adv"
-        aria-label={t("harnesses.detailsLabel", {
-          harness: name,
-          status: updating ? t("harnesses.updating") : title,
-        })}
-        title={updating ? t("harnesses.updating") : title}
-      >
-        {updating ? (
-          <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-        ) : (
-          <CircleArrowUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        )}
-      </PopoverTrigger>
+      <Tip label={updating ? t("harnesses.updating") : title} type="description">
+        <PopoverTrigger
+          className="q-btn ghost q-harness-adv"
+          aria-label={t("harnesses.detailsLabel", {
+            harness: name,
+            status: updating ? t("harnesses.updating") : title,
+          })}
+        >
+          {updating ? (
+            <BusyIcon />
+          ) : (
+            <CircleArrowUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          )}
+        </PopoverTrigger>
+      </Tip>
       <PopoverContent side="bottom" align="start" className="grid gap-3">
         <div className="grid gap-0.5">
           <PopoverTitle>{title}</PopoverTitle>
@@ -201,10 +204,7 @@ function UpdateAdvisory({ row, source }: { row: HarnessVersionInfo; source: RowS
             disabled={updating || !source.online}
             onClick={source.update}
           >
-            {updating ? (
-              <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-            ) : null}
-            {updating ? t("harnesses.updating") : t("harnesses.updateNow")}
+            <SwapLabel labels={[t("harnesses.updateNow"), t("harnesses.updating")]} on={updating} />
           </button>
         ) : null}
         {command ? (
@@ -317,7 +317,7 @@ function UpdateLogDialog({
             ) : (
               <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             )}
-            {copied ? t("common:copied") : t("common:copy")}
+            <SwapLabel labels={[t("common:copy"), t("common:copied")]} on={copied} />
           </Button>
           <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
             {t("common:close")}
@@ -445,26 +445,33 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
                 disabled={updating || !source.online}
                 onClick={source.update}
               >
-                {updating ? (
-                  <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                ) : null}
-                {updating ? t("harnesses.updating") : t("harnesses.update")}
+                <SwapLabel
+                  labels={[t("harnesses.update"), t("harnesses.updating")]}
+                  on={updating}
+                />
               </button>
             ) : null}
             {canInstall ? (
-              <button
-                type="button"
-                className="q-btn secondary"
-                aria-label={t("harnesses.installLabel", { harness: name })}
-                title={source.allowed ? undefined : t("harnesses.installNeedsAdmin")}
-                disabled={installing || !source.online || !source.allowed}
-                onClick={source.install}
+              <Tip
+                label={t("harnesses.installNeedsAdmin")}
+                type="description"
+                disabled={source.allowed}
               >
-                {installing ? (
-                  <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                ) : null}
-                {installing ? t("harnesses.installing") : t("harnesses.installButton")}
-              </button>
+                <button
+                  type="button"
+                  className="q-btn secondary"
+                  aria-label={t("harnesses.installLabel", { harness: name })}
+                  disabled={installing || !source.online}
+                  // Still focusable: the tip says why it does nothing.
+                  aria-disabled={!source.allowed || undefined}
+                  onClick={source.allowed ? source.install : undefined}
+                >
+                  <SwapLabel
+                    labels={[t("harnesses.installButton"), t("harnesses.installing")]}
+                    on={installing}
+                  />
+                </button>
+              </Tip>
             ) : null}
           </div>
         ) : null}
@@ -558,7 +565,10 @@ function AgentRow({
               strokeWidth={1.5}
               aria-hidden
             />
-            {agent.installed ? t("harnesses.acp.check") : t("harnesses.checkAgain")}
+            <SwapLabel
+              labels={[t("harnesses.checkAgain"), t("harnesses.acp.check")]}
+              on={agent.installed}
+            />
           </button>
           {managedBy === null ? (
             <Menu>
@@ -896,11 +906,10 @@ function AgentForm({
           onClick={() => void save()}
           disabled={saving}
         >
-          {saving
-            ? t("common:saving")
-            : agent === "new"
-              ? t("harnesses.acp.addAgent")
-              : t("common:saveChanges")}
+          <SwapLabel
+            labels={[t("common:saveChanges"), t("common:saving"), t("harnesses.acp.addAgent")]}
+            on={saving ? 1 : agent === "new" ? 2 : 0}
+          />
         </button>
       </div>
     </div>
@@ -922,27 +931,31 @@ function UpdateAllButton({
   const { t } = useTranslation(["settings", "common"]);
   if (updatable.length === 0 && !running) return null;
   return (
-    <button
-      type="button"
-      className="q-btn secondary"
-      disabled={running || disabled}
-      aria-label={running ? t("harnesses.updating") : t("harnesses.updateAll")}
-      title={formatList(
+    <Tip
+      label={formatList(
         updatable.map((kind) => HARNESS_LABELS[kind]),
         "conjunction",
         "narrow",
       )}
-      onClick={onClick}
+      type="description"
     >
-      <span className="q-swap">
-        <span className="q-swap-i" data-on={!running || undefined}>
-          {t("harnesses.updateAll")}
+      <button
+        type="button"
+        className="q-btn secondary"
+        disabled={running || disabled}
+        aria-label={running ? t("harnesses.updating") : t("harnesses.updateAll")}
+        onClick={onClick}
+      >
+        <span className="q-swap">
+          <span className="q-swap-i" data-on={!running || undefined}>
+            {t("harnesses.updateAll")}
+          </span>
+          <span className="q-swap-i" data-on={running || undefined}>
+            {t("harnesses.updating")}
+          </span>
         </span>
-        <span className="q-swap-i" data-on={running || undefined}>
-          {t("harnesses.updating")}
-        </span>
-      </span>
-    </button>
+      </button>
+    </Tip>
   );
 }
 
@@ -1146,7 +1159,10 @@ function EveryMachineField({ frontName }: { frontName: string | null }) {
             disabled={everywhere || plan.checking || plan.count === 0}
             onClick={() => void updateEverywhere()}
           >
-            {everywhere ? t("harnesses.updating") : t("harnesses.machines.updateEverywhere")}
+            <SwapLabel
+              labels={[t("harnesses.machines.updateEverywhere"), t("harnesses.updating")]}
+              on={everywhere}
+            />
           </button>
         ) : null}
       </div>

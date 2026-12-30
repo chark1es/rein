@@ -2,6 +2,7 @@ import { CircleCheckIcon, KeyRoundIcon, PlusIcon, TriangleAlertIcon } from "luci
 import { createContext, type ReactNode, useContext, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { storeGeneration } from "@/features/settingsScope/perComputer";
@@ -165,7 +166,10 @@ function GeneratorRow({ id, testable }: { id: TextGeneratorId; testable: boolean
           disabled={testing || !testable}
           onClick={() => void textGen.testTextGenerator(generator.id)}
         >
-          {testing ? t("textGeneration.testing") : t("textGeneration.test")}
+          <SwapLabel
+            labels={[t("textGeneration.test"), t("textGeneration.testing")]}
+            on={testing}
+          />
         </button>
         <div className="q-field-result">
           <TestResult generatorId={generator.id} />
@@ -333,7 +337,7 @@ export function AddGenerator({ onClose }: { onClose: () => void }) {
             });
           }}
         >
-          {saving ? t("common:saving") : t("textGeneration.saveGenerator")}
+          <SwapLabel labels={[t("textGeneration.saveGenerator"), t("common:saving")]} on={saving} />
         </button>
       </div>
     </div>

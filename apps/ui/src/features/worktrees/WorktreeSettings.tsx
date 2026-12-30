@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { ManagedFolderSettings } from "@/features/projects/ManagedFolderSettings";
 import {
@@ -181,7 +182,7 @@ function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsV
               });
             }}
           >
-            {scoped.saving ? t("common:saving") : t("common:save")}
+            <SwapLabel labels={[t("common:save"), t("common:saving")]} on={scoped.saving} />
           </button>
         </div>
       </div>
@@ -262,7 +263,7 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
             disabled={disabled || !dirty}
             onClick={saveLocation}
           >
-            {saving ? t("common:saving") : t("common:save")}
+            <SwapLabel labels={[t("common:save"), t("common:saving")]} on={saving} />
           </button>
         </div>
       </div>

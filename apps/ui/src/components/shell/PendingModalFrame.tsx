@@ -126,7 +126,11 @@ export function PendingModalFrame({
     <div
       className={cn(
         "fixed inset-0 bottom-[var(--rein-keyboard,0px)] z-50 flex justify-center",
-        isPhone ? "items-end p-0" : "items-center p-4",
+        // The top edge the real dialog has (`dialogTopClassName`), so the title
+        // stays put when it takes over.
+        isPhone
+          ? "items-end p-0"
+          : "items-start px-4 pt-[min(var(--dialog-gap,6rem),clamp(1rem,12dvh,6rem))]",
       )}
     >
       <div

@@ -88,6 +88,11 @@
     "open": "Abrir"
   },
   "mcp": {
+    "later": "Ahora no",
+    "approvalArrived": "Aprobación de herramienta compartida: {{machine}} quiere ejecutar {{tool}}",
+    "approvalsAway_one": "{{count, number}} aprobación de herramienta pendiente",
+    "approvalsAway_many": "{{count, number}} aprobaciones de herramientas pendientes",
+    "approvalsAway_other": "{{count, number}} aprobaciones de herramientas pendientes",
     "saveFailed": "No se pudo guardar {{name}}.",
     "nothingChanged": "No cambió nada en esta máquina.",
     "removeFailed": "No se pudo quitar {{name}}.",

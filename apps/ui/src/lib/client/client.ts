@@ -935,7 +935,10 @@ function onceRequestType(body: ClientRequest): ClientRequest["type"] {
 /** Reads that can wait behind a large, partially reassembled reply. */
 function bulkRead(type: ClientRequest["type"]): boolean {
   return (
-    type === "get_thread" || type === "list_threads" || type === "get_blob" || type === "fs_download"
+    type === "get_thread" ||
+    type === "list_threads" ||
+    type === "get_blob" ||
+    type === "fs_download"
   );
 }
 

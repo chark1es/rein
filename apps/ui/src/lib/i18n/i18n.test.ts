@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   activeLocale,
@@ -9,6 +9,7 @@ import {
   formatAge,
   formatClock,
   formatClockUnit,
+  formatDateTime,
   formatDuration,
   formatNumber,
   formatRelativeTime,
@@ -224,6 +225,37 @@ describe("plurals and formatting", () => {
       expect(built).toBe(2);
     } finally {
       Intl.NumberFormat = Original;
+    }
+  });
+
+  it("reuses one date formatter until the device's time zone changes", () => {
+    const Original = Intl.DateTimeFormat;
+    let built = 0;
+    const Counting = function (this: unknown, ...args: ConstructorParameters<typeof Original>) {
+      built += 1;
+      return new Original(...args);
+    } as unknown as typeof Intl.DateTimeFormat;
+    // Options no other test uses, so the first call has to build.
+    const options = { hour: "2-digit", minute: "2-digit", second: "2-digit" } as const;
+    const at = "2026-11-25T12:00:00Z";
+    const first = formatDateTime(at, options);
+    Intl.DateTimeFormat = Counting;
+    try {
+      expect(formatDateTime(at, { ...options })).toBe(first);
+      expect(built).toBe(0);
+
+      vi.spyOn(Date.prototype, "getTimezoneOffset").mockReturnValue(-845);
+      vi.spyOn(Original.prototype, "resolvedOptions").mockReturnValue({
+        timeZone: "Pacific/Chatham",
+      } as Intl.ResolvedDateTimeFormatOptions);
+      formatDateTime(at, options);
+      // One to read the new zone, one to write times in it.
+      expect(built).toBe(2);
+      formatDateTime(at, options);
+      expect(built).toBe(2);
+    } finally {
+      Intl.DateTimeFormat = Original;
+      vi.restoreAllMocks();
     }
   });
 

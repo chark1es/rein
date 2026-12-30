@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Switch } from "@/components/ui/switch";
 import { loadProjects, useProjects } from "@/features/projects/store";
 import { useTextGeneration } from "@/features/text-generation/textGenerationStore";
@@ -81,7 +81,7 @@ function SaveBar({
         disabled={saving || !changed}
         onClick={onSave}
       >
-        {saving ? t("saving") : t("save")}
+        <SwapLabel labels={[t("save"), t("saving")]} on={saving} />
       </button>
     </div>
   );

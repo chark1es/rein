@@ -249,8 +249,8 @@ export function planAssignments(plan: DropPlan, activeKey: string): OrderAssignm
   }
 }
 
-/** The summary fields a drop changes; the overlay shows these and nothing else. */
-export const PLACEMENT_FIELDS = [
+/** The summary fields that place a thread. */
+const PLACEMENT_FIELDS = [
   "pinned",
   "pinned_at",
   "pin_order_key",
@@ -261,36 +261,28 @@ export const PLACEMENT_FIELDS = [
   "snoozed_until",
   "snooze_until",
   "snoozed_at",
+  "archived_at",
 ] as const satisfies ReadonlyArray<keyof ThreadSummary>;
 
-/** `live` with the placement a drop gave it in `dropped`; everything else stays live. */
-export function withPlacement(live: ThreadSummary, dropped: ThreadSummary): ThreadSummary {
+/** `live` placed as `placed` is; everything else stays live. */
+export function withPlacement(live: ThreadSummary, placed: ThreadSummary): ThreadSummary {
   const next: Record<string, unknown> = { ...live };
   for (const field of PLACEMENT_FIELDS) {
-    if (field in dropped) next[field] = dropped[field];
+    if (field in placed) next[field] = placed[field];
     else delete next[field];
   }
   return next as ThreadSummary;
-}
-
-/**
- * Whether the daemon's summary shows what the drop expected: the same pin,
- * keys, settlement and snooze. Times differ (the daemon stamps its own).
- */
-export function placementAgrees(live: ThreadSummary, expected: ThreadSummary): boolean {
-  return (
-    live.pinned === expected.pinned &&
-    (live.pin_order_key ?? null) === (expected.pin_order_key ?? null) &&
-    (live.active_order_key ?? null) === (expected.active_order_key ?? null) &&
-    (live.settled_override === "settled") === (expected.settled_override === "settled") &&
-    (live.snoozed_until == null) === (expected.snoozed_until == null)
-  );
 }
 
 function without<T extends object, K extends keyof T>(value: T, keys: readonly K[]): Omit<T, K> {
   const copy = { ...value };
   for (const key of keys) delete copy[key];
   return copy;
+}
+
+/** The thread as the daemon will store it after a plain unpin, which keeps its snooze. */
+export function withoutPin(thread: ThreadSummary): ThreadSummary {
+  return { ...without(thread, ["pinned_at", "pin_order_key"]), pinned: false };
 }
 
 /**
@@ -319,7 +311,11 @@ export function applyDrop(
     };
   }
   const resumed: ThreadSummary = wasSettled
-    ? { ...without(awake, ["settled_at"]), settled_override: "active", unsettled_at: now }
+    ? {
+        ...without(awake, ["settled_at", "archived_at"]),
+        settled_override: "active",
+        unsettled_at: now,
+      }
     : awake;
   if (section === "pinned") {
     const key = orderKey ?? thread.pin_order_key;

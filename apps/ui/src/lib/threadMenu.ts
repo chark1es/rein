@@ -70,14 +70,18 @@ export function threadMenuModel(
     snoozeDisabled: !snoozed && (archived || !canSnooze(thread, options.daemonNow ?? options.now)),
     autoSettle: options.lifecycle ? (thread.auto_settle_disabled_at ? "never" : "follow") : null,
     share: !settled,
-    rowAction: snoozed
-      ? "wake"
-      : settled
-        ? "unsettle"
-        : options.lifecycle && settleRefused(thread)
-          ? null
-          : "settle",
+    rowAction: threadRowAction(thread, { snoozed, lifecycle: options.lifecycle }),
   };
+}
+
+/** {@link ThreadMenuModel.rowAction}, for a row, which is told whether its thread is snoozed. */
+export function threadRowAction(
+  thread: ThreadSummary,
+  options: { snoozed: boolean; lifecycle: boolean },
+): ThreadMenuModel["rowAction"] {
+  if (options.snoozed) return "wake";
+  if (isSettled(thread)) return "unsettle";
+  return options.lifecycle && settleRefused(thread) ? null : "settle";
 }
 
 /**

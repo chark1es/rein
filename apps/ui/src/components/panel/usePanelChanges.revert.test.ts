@@ -2,7 +2,7 @@
 
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CHANGES_SELECT_EVENT } from "@/features/changes/store";
+import { requestChangesTurn } from "@/features/changes/store";
 import type { ClientRequest, FsTurnChanges, ResponseBody, ThreadSummary } from "@/gen";
 import { usePanelChanges } from "./usePanelChanges";
 
@@ -86,6 +86,7 @@ vi.mock("@/lib/store/appStore", () => {
       machine === "A" && !mock.connected
         ? null
         : { machine, client: machine === "A" ? client : other },
+    onConnectionReady: () => () => undefined,
     getClient: () => (mock.state.focus === "A" ? client : other),
     pushToast: mock.toast,
   };
@@ -129,7 +130,7 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 
 function select(turnId: string) {
   act(() => {
-    window.dispatchEvent(new CustomEvent(CHANGES_SELECT_EVENT, { detail: { turnId } }));
+    requestChangesTurn("A", "th_1", turnId);
   });
 }
 
@@ -222,6 +223,53 @@ describe("usePanelChanges revert safety", () => {
     await act(async () => slow.resolve(turnB));
     await waitFor(() => expect(result.current.actionable).toBe(true));
   });
+});
+
+it("opens on the turn a card asked for while the panel was closed, once", async () => {
+  mock.lists.turn_a = async () => turnA;
+  mock.lists.turn_b = async () => turnB;
+  select("turn_a");
+  const first = renderHook(() => usePanelChanges(thread, "none"));
+  await waitFor(() => expect(first.result.current.actionable).toBe(true));
+  expect(first.result.current.planRevert()?.turnId).toBe("turn_a");
+  // The latest turn, which would revert other files, was never even read.
+  expect(mock.sent).toMatchObject([{ type: "fs_turn_changes", turn_id: "turn_a" }]);
+  first.unmount();
+  const again = renderHook(() => usePanelChanges(thread, "none"));
+  expect(again.result.current.turnId).toBe("turn_b");
+  again.unmount();
+});
+
+it.each([
+  ["another thread", "A", "th_2"],
+  ["another computer", "B", "th_1"],
+])("does not open on a turn asked for on %s", (_, machine, threadId) => {
+  act(() => requestChangesTurn(machine, threadId, "turn_a"));
+  const panel = renderHook(() => usePanelChanges(thread, "none"));
+  expect(panel.result.current.turnId).toBe("turn_b");
+  panel.unmount();
+});
+
+it("keeps Revert usable while the list refreshes by itself, on the etags it shows", async () => {
+  const turn = mock.state.logs.th_1.turns[1] as { status: string };
+  turn.status = "running";
+  try {
+    mock.lists.turn_b = async () => turnB;
+    const { result, rerender } = renderHook(() => usePanelChanges(thread, "none", true));
+    await waitFor(() => expect(result.current.actionable).toBe(true));
+    const slow = deferred<FsTurnChanges>();
+    mock.lists.turn_b = () => slow.promise;
+    mock.sent = [];
+    turn.status = "completed";
+    rerender();
+    await waitFor(() => expect(mock.sent.map((r) => r.type)).toEqual(["fs_turn_changes"]));
+    expect(result.current.actionable).toBe(true);
+    // The daemon checks this etag, so a file that moved since is refused there.
+    expect(result.current.planRevert()?.files[0]?.after_etag).toBe("e-now");
+    await act(async () => slow.resolve(turnB));
+  } finally {
+    turn.status = "completed";
+  }
 });
 
 it.each([true, false])(

@@ -3,6 +3,7 @@
 // whose theme differs from the system's never sees the other one flash while
 // the app's script loads. index.html loads it as a blocking script in <head>;
 // it is a file, not inline, because the app's CSP allows only 'self' scripts.
+// It also shapes the outline index.html draws until the app's first render.
 // `applyTheme` in src/lib/store/appStore.ts takes over once the app runs and
 // must set the same classes, attribute and colours.
 (() => {
@@ -94,5 +95,37 @@
     }
   } catch {
     // Never block the app over a theme.
+  }
+})();
+
+// The outline of the shell (index.html, `.q-boot`): the sidebar as this device
+// last had it (`rein.layout`, appStore.ts), and the phone's tab bar on the
+// screens that have one. The desktop and phone apps load from the device in one
+// go and lay their top row out for the system's window buttons, so they skip it.
+(() => {
+  try {
+    const root = document.documentElement;
+    if ("__TAURI_INTERNALS__" in window) {
+      root.dataset.boot = "off";
+      return;
+    }
+    const src = document.currentScript?.src ?? "";
+    const dir = src ? new URL(".", src).pathname : "/";
+    const namespace = dir === "/" ? "" : dir;
+    let path = window.location.pathname;
+    if (path.startsWith(dir)) path = `/${path.slice(dir.length)}`;
+    // Pushed screens carry their own back button instead of the tabs.
+    if (!/^\/(?:t|ide|pairing|add|approve)(?:\/|$)/.test(path)) root.dataset.bootTabs = "";
+    let layout = null;
+    try {
+      layout = JSON.parse(window.localStorage.getItem(`${namespace}rein.layout`) ?? "null");
+    } catch {
+      // Storage refused, or unreadable: the app starts from its defaults too.
+    }
+    if (layout?.sidebarOpen === false) root.dataset.bootSide = "closed";
+    const width = Number(layout?.sidebarWidth);
+    if (width >= 240 && width <= 420) root.style.setProperty("--boot-side", `${width}px`);
+  } catch {
+    // Never block the app over an outline.
   }
 })();

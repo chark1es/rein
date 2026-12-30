@@ -86,6 +86,9 @@
     "open": "打开"
   },
   "mcp": {
+    "later": "稍后处理",
+    "approvalArrived": "共享工具审批：{{machine}} 想运行 {{tool}}",
+    "approvalsAway_other": "{{count, number}} 个工具审批待处理",
     "saveFailed": "无法保存 {{name}}。",
     "nothingChanged": "这台机器上没有任何更改。",
     "removeFailed": "无法移除 {{name}}。",

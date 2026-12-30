@@ -10,8 +10,12 @@
 import { ShieldCheckIcon } from "lucide-react";
 import { useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 
-import { pendingMcpApprovals, respondMcpApproval, useMcp } from "@/features/mcp/store";
+import { foldMcpApproval, useMcpApprovalCards } from "@/features/mcp/approvals";
+import { respondMcpApproval } from "@/features/mcp/store";
+import type { McpShareApproval } from "@/gen";
+import { useNow } from "@/hooks/use-now";
 import { formatRelativeTime } from "@/lib/i18n";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { sshAvailable } from "@/lib/platform/sshShell";
@@ -30,20 +34,23 @@ export function machineApprovalRoute(server: string, tool: string, canAdd: boole
 }
 
 export function McpApprovalCard() {
-  const approvals = useMcp((state) => state.approvals);
+  const { shown } = useMcpApprovalCards();
+  const first = shown[0];
+  if (!first) return null;
+  // Keyed by the request: its buttons, and the focus on one, are never the next
+  // request's. An Enter meant for this call must not approve another.
+  return <Card key={first.approval_id} approval={first} more={shown.length - 1} />;
+}
+
+function Card({ approval: first, more }: { approval: McpShareApproval; more: number }) {
   const hosts = useApp((state) => state.hosts);
   const connection = useApp((state) => state.connection.status);
   const [sending, setSending] = useState(false);
-  const { t } = useTranslation(["library", "common"]);
-
-  const pending = pendingMcpApprovals(approvals);
-  const first = pending[0];
-  if (!first) return null;
+  const { t } = useTranslation(["library", "common", "shell"]);
+  const now = useNow(10_000);
 
   const machineName = hosts[first.machine]?.name ?? first.machine;
-  const more = pending.length - 1;
   const blocked = connection !== "online" || sending;
-  const now = Date.now();
   const expiresAt = Date.parse(first.expires_at);
   const expiring = !(expiresAt - now > 0);
 
@@ -94,6 +101,14 @@ export function McpApprovalCard() {
           </span>
         ) : null}
         <span className="grow" />
+        {/* Works offline too: the card, and the browser page it covers, need no answer. */}
+        <button
+          type="button"
+          className="q-btn ghost"
+          onClick={() => foldMcpApproval(first.approval_id)}
+        >
+          {t("shell:mcp.later")}
+        </button>
         <button
           type="button"
           className="q-btn secondary"
@@ -109,7 +124,10 @@ export function McpApprovalCard() {
           disabled={blocked}
           onClick={() => answer("approve")}
         >
-          {sending ? t("mcp.approval.answering") : t("mcp.approval.approveOnce")}
+          <SwapLabel
+            labels={[t("mcp.approval.approveOnce"), t("mcp.approval.answering")]}
+            on={sending}
+          />
         </button>
       </div>
     </section>

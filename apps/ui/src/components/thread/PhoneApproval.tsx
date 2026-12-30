@@ -77,7 +77,8 @@ export function PhoneApprovalSheet({
       onOpenChange={setOpen}
       onOpenChangeComplete={(next) => (next ? undefined : onClose())}
     >
-      <SheetContent>
+      {/* On the sheet, not its first button: that is an answer. */}
+      <SheetContent initialFocus="content">
         <SheetHeader className="items-center gap-2.5">
           <EntityAvatar
             seed={harnessSeed(askerSeed?.host ?? thread.host, askerSeed?.harness ?? thread.harness)}

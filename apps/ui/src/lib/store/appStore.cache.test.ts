@@ -1211,33 +1211,37 @@ describe("reading ahead (ADR-101, round 1)", () => {
     expect(fake.followed.provider?.()).toEqual([]);
   });
 
-  it.each(["slow", "failed", "opened"])("rechecks read-ahead between pages when %s", async (mode) => {
-    fake.client.threadWatch = true;
-    const app = await boot(new ThreadCache(memoryBackend()));
-    connect(ready({ resumedFrom: null }));
-    await flush();
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let pages = 0;
-    fake.answers.set("get_thread", async () => {
-      await gate;
-      if (mode === "failed") throw new Error("read interrupted");
-      pages++;
-      return { ...page("t3", [], pages), more: pages === 1 };
-    });
-    app.prefetchThread("t3");
-    await flush();
-    expect(fake.followed.provider?.()).toEqual(["t3"]);
-    if (mode === "opened") app.openThread("t3");
-    if (mode !== "failed") fake.handlers.status?.({ ...app.getState().connection, latencyMs: 800 });
-    release();
-    await flush();
-    expect(sent("get_thread")).toHaveLength(mode === "opened" ? 2 : 1);
-    expect(fake.followed.provider?.()).toEqual(mode === "opened" ? ["t3"] : []);
-    expect(app.warmThreadsForTests()).not.toContain("t3");
-  });
+  it.each(["slow", "failed", "opened"])(
+    "rechecks read-ahead between pages when %s",
+    async (mode) => {
+      fake.client.threadWatch = true;
+      const app = await boot(new ThreadCache(memoryBackend()));
+      connect(ready({ resumedFrom: null }));
+      await flush();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let pages = 0;
+      fake.answers.set("get_thread", async () => {
+        await gate;
+        if (mode === "failed") throw new Error("read interrupted");
+        pages++;
+        return { ...page("t3", [], pages), more: pages === 1 };
+      });
+      app.prefetchThread("t3");
+      await flush();
+      expect(fake.followed.provider?.()).toEqual(["t3"]);
+      if (mode === "opened") app.openThread("t3");
+      if (mode !== "failed")
+        fake.handlers.status?.({ ...app.getState().connection, latencyMs: 800 });
+      release();
+      await flush();
+      expect(sent("get_thread")).toHaveLength(mode === "opened" ? 2 : 1);
+      expect(fake.followed.provider?.()).toEqual(mode === "opened" ? ["t3"] : []);
+      expect(app.warmThreadsForTests()).not.toContain("t3");
+    },
+  );
 
   it("drops speculative subscriptions on a slow link and opens a smaller tail on demand", async () => {
     fake.client.threadWatch = true;

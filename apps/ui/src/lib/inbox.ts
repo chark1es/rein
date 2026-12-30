@@ -19,8 +19,7 @@
 import type { HarnessKind, HostId, ThreadSection, ThreadSummary } from "@/gen";
 import { hostEnabled } from "@/lib/host-switch";
 import type { Route } from "@/lib/router";
-import type { AppState, DropOverlay, ThreadFilterState, UiState } from "@/lib/store/appStore";
-import { withPlacement } from "@/lib/threadDrop";
+import type { AppState, ThreadFilterState, UiState } from "@/lib/store/appStore";
 import { parseSearchQuery, threadMatches } from "@/lib/threadSearch";
 
 /** The five sections, in the order the list shows them. */
@@ -128,20 +127,33 @@ function ms(value: string | null | undefined): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-/** When the thread was created; an older daemon's summary falls back to its last activity. */
-function createdMs(thread: ThreadSummary): number {
-  return ms(thread.created_at) ?? ms(thread.last_activity) ?? 0;
+/**
+ * Keeps what `read` works out from a summary. A summary is replaced, never
+ * changed, so one thread's news parses the dates of that thread alone while
+ * the list around it is sorted again.
+ */
+function perSummary(read: (thread: ThreadSummary) => number): (thread: ThreadSummary) => number {
+  const known = new WeakMap<ThreadSummary, number>();
+  return (thread) => {
+    let value = known.get(thread);
+    if (value === undefined) {
+      value = read(thread);
+      known.set(thread, value);
+    }
+    return value;
+  };
 }
+
+/** When the thread was created; an older daemon's summary falls back to its last activity. */
+const createdMs = perSummary((thread) => ms(thread.created_at) ?? ms(thread.last_activity) ?? 0);
 
 function byId(left: ThreadSummary, right: ThreadSummary): number {
   return left.thread_id < right.thread_id ? -1 : left.thread_id > right.thread_id ? 1 : 0;
 }
 
+/** `at` is read for every comparison, so it is one of the kept stamps (`perSummary`). */
 function newestFirst(threads: readonly ThreadSummary[], at: (thread: ThreadSummary) => number) {
-  const stamps = new Map(threads.map((thread) => [thread, at(thread)]));
-  return [...threads].sort(
-    (left, right) => (stamps.get(right) ?? 0) - (stamps.get(left) ?? 0) || byId(left, right),
-  );
+  return [...threads].sort((left, right) => at(right) - at(left) || byId(left, right));
 }
 
 /**
@@ -159,15 +171,16 @@ export function sortPinnedByOrderKey(threads: readonly ThreadSummary[]): ThreadS
   return [...keyed, ...newestFirst(keyless, createdMs)];
 }
 
+const activeAnchorMs = perSummary((thread) =>
+  Math.max(createdMs(thread), ms(thread.unsettled_at) ?? 0),
+);
+
 /**
  * Active with the Working section off: threads without an order key come
  * first, newest of created or un-settled first, so new and un-settled
  * threads land on top. Threads with a key follow, by key.
  */
 export function sortActiveByOrderKey(threads: readonly ThreadSummary[]): ThreadSummary[] {
-  const anchor = (thread: ThreadSummary) =>
-    Math.max(createdMs(thread), ms(thread.unsettled_at) ?? 0);
-  const stamps = new Map(threads.map((thread) => [thread, anchor(thread)]));
   return [...threads].sort((left, right) => {
     const a = left.active_order_key;
     const b = right.active_order_key;
@@ -175,10 +188,20 @@ export function sortActiveByOrderKey(threads: readonly ThreadSummary[]): ThreadS
     if (a != null && b == null) return 1;
     let order = 0;
     if (a != null && b != null) order = a < b ? -1 : a > b ? 1 : 0;
-    else order = (stamps.get(right) ?? 0) - (stamps.get(left) ?? 0);
+    else order = activeAnchorMs(right) - activeAnchorMs(left);
     return order || byId(left, right);
   });
 }
+
+const returnedMs = perSummary((thread) =>
+  Math.max(
+    createdMs(thread),
+    ms(thread.unsettled_at) ?? 0,
+    ms(thread.last_turn_requested_at) ?? 0,
+    ms(thread.last_turn_completed_at) ?? 0,
+    ms(thread.returned_at) ?? 0,
+  ),
+);
 
 /**
  * Active with the Working section on: by when each thread came back to the
@@ -186,36 +209,29 @@ export function sortActiveByOrderKey(threads: readonly ThreadSummary[]): ThreadS
  * completion, and the moment it stopped working.
  */
 export function sortInboxByReturn(threads: readonly ThreadSummary[]): ThreadSummary[] {
-  return newestFirst(threads, (thread) =>
-    Math.max(
-      createdMs(thread),
-      ms(thread.unsettled_at) ?? 0,
-      ms(thread.last_turn_requested_at) ?? 0,
-      ms(thread.last_turn_completed_at) ?? 0,
-      ms(thread.returned_at) ?? 0,
-    ),
-  );
+  return newestFirst(threads, returnedMs);
 }
+
+const sentMs = perSummary((thread) =>
+  Math.max(
+    createdMs(thread),
+    ms(thread.last_user_message_at ?? thread.last_turn_requested_at) ?? 0,
+  ),
+);
 
 /**
  * Working: by when the person last sent work, the last message sent into the
  * thread, or the last turn's request when there is none.
  */
 export function sortWorkingBySend(threads: readonly ThreadSummary[]): ThreadSummary[] {
-  return newestFirst(threads, (thread) =>
-    Math.max(
-      createdMs(thread),
-      ms(thread.last_user_message_at ?? thread.last_turn_requested_at) ?? 0,
-    ),
-  );
+  return newestFirst(threads, sentMs);
 }
+
+const wakesMs = perSummary((thread) => ms(thread.snoozed_until) ?? 0);
 
 /** Snoozed: the earliest wake first. */
 export function sortSnoozed(threads: readonly ThreadSummary[]): ThreadSummary[] {
-  return [...threads].sort(
-    (left, right) =>
-      (ms(left.snoozed_until) ?? 0) - (ms(right.snoozed_until) ?? 0) || byId(left, right),
-  );
+  return [...threads].sort((left, right) => wakesMs(left) - wakesMs(right) || byId(left, right));
 }
 
 /**
@@ -236,9 +252,11 @@ export function settledTimestamp(thread: ThreadSummary): number {
   return ms(thread.last_activity) ?? 0;
 }
 
+const settledMs = perSummary(settledTimestamp);
+
 /** Settled: newest settlement first; ties by id so the order is stable. */
 export function sortSettled(threads: readonly ThreadSummary[]): ThreadSummary[] {
-  return newestFirst(threads, settledTimestamp);
+  return newestFirst(threads, settledMs);
 }
 
 export type InboxPartition = Record<ThreadSection, ThreadSummary[]>;
@@ -285,19 +303,6 @@ export function partitionThreads(
   };
 }
 
-/**
- * Shows a thread where a drag or move put it while the daemon applies it
- * (the store's `dropOverlay`); only its placement fields change.
- */
-export function withDrop(
-  overlay: DropOverlay | null | undefined,
-): (thread: ThreadSummary) => ThreadSummary {
-  return (thread) => {
-    const dropped = overlay?.threads[thread.thread_id];
-    return dropped ? withPlacement(thread, dropped) : thread;
-  };
-}
-
 /** The sidebar's layout preferences that change the partition. */
 export type InboxLayout = {
   workingSection: boolean;
@@ -314,20 +319,19 @@ export type InboxLayout = {
 /**
  * The parts of the app state the inbox is built from. A component reads these
  * fields one by one (`useInboxInput`), never the whole state, so a streamed
- * token, which changes only a thread's log, does not rebuild the list (ADR-114).
+ * token, which changes only a thread's log, does not rebuild the list
+ * (ADR-114). `threads` are the merged rows, pending actions included.
  */
-export type InboxInput = Pick<AppState, "threads" | "dropOverlay" | "hosts"> & {
+export type InboxInput = Pick<AppState, "threads" | "hosts"> & {
   ui: Pick<UiState, "query" | "filter">;
 };
 
 export function inboxForState(state: InboxInput, now: number, layout: InboxLayout): InboxPartition {
-  const visible = Object.values(state.threads)
-    .map(withDrop(state.dropOverlay))
-    .filter(
-      (thread) =>
-        matchesQuery(thread, state.ui.query, state.hosts[thread.host]?.name) &&
-        matchesFilter(thread, state.ui.filter, now, state.hosts[thread.host]?.name),
-    );
+  const visible = Object.values(state.threads).filter(
+    (thread) =>
+      matchesQuery(thread, state.ui.query, state.hosts[thread.host]?.name) &&
+      matchesFilter(thread, state.ui.filter, now, state.hosts[thread.host]?.name),
+  );
   return partitionThreads(visible, {
     now,
     workingSection: layout.workingSection && !layout.groupByProject,

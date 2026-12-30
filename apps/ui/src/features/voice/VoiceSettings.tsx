@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
@@ -202,7 +202,7 @@ function HostForm({ saved }: { saved: DictationSettings }) {
             });
           }}
         >
-          {saving ? t("common:saving") : t("common:save")}
+          <SwapLabel labels={[t("common:save"), t("common:saving")]} on={saving} />
         </button>
       </div>
     </div>
