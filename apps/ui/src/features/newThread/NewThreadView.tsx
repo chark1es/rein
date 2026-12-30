@@ -2437,11 +2437,13 @@ export function NewThreadView() {
               type="button"
               className={cn("q-send", canStart && "ready")}
               disabled={!canStart}
-              // For the draft that was there as the press began, and where it was to run.
+              // For the draft that was there as the press began, where it was to run, by
+              // which agent and with which permissions: a probe can change the last.
               {...press.button(
                 JSON.stringify([
                   [slotHost, workspace, preset?.machine, savedStart?.startId],
                   [worktree, fromOrigin, pull],
+                  [harness, agentId, runtimeMode],
                 ]),
                 { onClick: () => void submit() },
               )}

@@ -23937,6 +23937,7 @@ gives itself. That is made from the host's name. Two computers named alike had o
   them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
   the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
   checked a computer for an account. A sign-in that is on its way or failed is no evidence either.
+  rein-connect dates the arrival, and the words have this device's time, whose clock can be ahead: an hour is added.
 - **Where a thread's words are is remembered with its computer**, not only with the way in, which another pairing takes
   over. A box that opened before its computer was known keeps its place. It is the first computer's that answers
   there, and no later one's.

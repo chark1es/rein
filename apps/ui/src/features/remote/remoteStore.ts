@@ -292,12 +292,18 @@ export type RemoteState = {
   relayReachable: boolean | null;
 };
 
+/**
+ * How far this device's clock may have been ahead of rein-connect's: words carry the
+ * time of the one, and the row in the account that of the other.
+ */
+const CLOCK_AHEAD_MS = 60 * 60_000;
+
 /** See `hereSince`: this device's row in the account dates from its sign-in. */
 setAccountArrival(() => {
   const { phase, device, verified } = getRemoteState();
   if (phase === "signed_in") {
     const came = Date.parse(device?.created_at ?? "");
-    return Number.isNaN(came) ? null : came;
+    return Number.isNaN(came) ? null : came + CLOCK_AHEAD_MS;
   }
   if (phase === "loading") return null;
   // Computers were checked for an account that is gone, whoever's it was: also when a
