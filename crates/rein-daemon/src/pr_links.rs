@@ -2196,8 +2196,17 @@ impl PrLinkService {
 
         // The scheduled poll is a background read; a link, a list and a
         // watch's first read are not, and stay interactive.
-        let read = rein_forge::background(self.read_full(&key.account_id, &key.repo, key.number));
-        let snapshot = match read.await {
+        let account = self
+            .lock_watches()
+            .account_reads
+            .entry(key.account_id.clone())
+            .or_default()
+            .clone();
+        let read = {
+            let _turn = account.lock().await;
+            rein_forge::background(self.read_full(&key.account_id, &key.repo, key.number)).await
+        };
+        let snapshot = match read {
             Ok(snapshot) => snapshot,
             Err(PrSourceError::RateLimited { retry_after }) => {
                 let pause = retry_after
@@ -2608,6 +2617,7 @@ struct WatchRegistry {
     prs: HashMap<PrKey, WatchedPr>,
     quarantined: Vec<StoredPrWatch>,
     polling: HashSet<PrKey>,
+    account_reads: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Every watcher generation, and every bump to one, is drawn from this one
     /// service-wide counter. A generation therefore identifies one watcher's
     /// state at one moment and is never handed to another watcher: an
@@ -5476,6 +5486,21 @@ pub(crate) mod tests {
         }
         assert_eq!(sink.wakes().len(), MAX_COMMENT_ONLY_WAKES as usize);
         assert!(service.watching_threads(&repo(), 7).is_empty());
+    }
+
+    #[tokio::test]
+    async fn competing_polls_share_an_account_read_limit() {
+        let (service, source, sink) = service().await;
+        watched(&service, &sink, &thread("held")).await;
+        let (started, release) = source.gate_next_checks();
+        let other = service.clone();
+        let first = tokio::spawn(async move { other.poll_once().await });
+        started.await.unwrap();
+        let account = service.lock_watches().account_reads["acct_1"].clone();
+        assert!(account.try_lock().is_err());
+        release.send(()).unwrap();
+        first.await.unwrap();
+        assert!(account.try_lock().is_ok());
     }
 
     /// A refused read stays refused, so the watch ends, and says why.
