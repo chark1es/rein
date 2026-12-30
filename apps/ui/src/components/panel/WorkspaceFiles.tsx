@@ -98,6 +98,11 @@ type KeptTree = {
   listings: Record<string, FsListing>;
   expanded: Record<string, true>;
   rootOpen: boolean;
+  /**
+   * By folder, when the badges it kept go unless something confirms them. The
+   * time belongs to the badges: whoever comes back does not start it again.
+   */
+  until: Map<string, number>;
 };
 
 /**
@@ -401,7 +406,20 @@ function WorkspaceTree({
   const focusNonce = useApp((state) => state.ui.focusFilesNonce);
   const body = useRef<HTMLDivElement>(null);
   useKeptScroll(body, JSON.stringify(["files", treeKey]));
-  const [kept] = useState(() => keptTrees.get(treeKey));
+  const [kept] = useState(() => {
+    const tree = keptTrees.get(treeKey);
+    if (!tree) return undefined;
+    // Badges whose time ran out while nobody looked are not even shown.
+    const listings = { ...tree.listings };
+    const until = new Map<string, number>();
+    for (const [path, at] of tree.until) {
+      const listing = listings[path];
+      if (at > Date.now()) until.set(path, at);
+      else if (listing) listings[path] = withBadges(listing, []);
+    }
+    return { ...tree, listings, until };
+  });
+  const [until] = useState(() => kept?.until ?? new Map<string, number>());
   const [listings, setListings] = useState<Record<string, FsListing>>(kept?.listings ?? {});
   const [expanded, setExpanded] = useState<Record<string, true>>(kept?.expanded ?? {});
   const [rootOpen, setRootOpen] = useState(kept?.rootOpen ?? true);
@@ -423,8 +441,8 @@ function WorkspaceTree({
 
   useEffect(() => {
     // A tree that never loaded is no tree to come back to.
-    if (listings[""]) keepTree(treeKey, { listings, expanded, rootOpen });
-  }, [treeKey, listings, expanded, rootOpen]);
+    if (listings[""]) keepTree(treeKey, { listings, expanded, rootOpen, until });
+  }, [treeKey, listings, expanded, rootOpen, until]);
 
   /** Bumped by a reconnect and by leaving the workspace: older answers are dropped. */
   const generation = useRef(0);
@@ -437,15 +455,19 @@ function WorkspaceTree({
   /** By folder, for a daemon that sends the git badges after the listing. */
   const awaited = useRef(new Map<string, Awaited>());
   /**
-   * By folder, when the badges it kept go unless something confirms them. Neither
-   * another reading nor a reconnect starts it again: a clean folder that is read
-   * every few seconds would keep them for good.
+   * The timers for `until`. Neither another reading nor a reconnect starts one
+   * again: a clean folder that is read every few seconds would keep its badges
+   * for good.
    */
   const fading = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  const confirmed = useCallback((path: string) => {
-    clearTimeout(fading.current.get(path));
-    fading.current.delete(path);
-  }, []);
+  const confirmed = useCallback(
+    (path: string) => {
+      clearTimeout(fading.current.get(path));
+      fading.current.delete(path);
+      until.delete(path);
+    },
+    [until],
+  );
   const put = useCallback((path: string, listing: FsListing) => {
     // At once: a change that arrives before the next render must find it.
     listingsRef.current = { ...listingsRef.current, [path]: listing };
@@ -460,6 +482,25 @@ function WorkspaceTree({
       if (listing) put(path, withBadges(listing, badges));
     },
     [put],
+  );
+  /** Takes a folder's badges away when their time is up. */
+  const fade = useCallback(
+    (path: string) => {
+      if (fading.current.has(path)) return;
+      const at = until.get(path) ?? Date.now() + BADGES_LATE_MS;
+      until.set(path, at);
+      fading.current.set(
+        path,
+        setTimeout(
+          () => {
+            confirmed(path);
+            badge(path, []);
+          },
+          Math.max(0, at - Date.now()),
+        ),
+      );
+    },
+    [until, confirmed, badge],
   );
   useWorkspaceUpdates(
     null,
@@ -519,15 +560,7 @@ function WorkspaceTree({
           const before = badgesOf(listingsRef.current[path]);
           wait.landed = true;
           put(path, withBadges(response.listing, before));
-          if (before.length > 0 && !fading.current.has(path)) {
-            fading.current.set(
-              path,
-              setTimeout(() => {
-                fading.current.delete(path);
-                badge(path, []);
-              }, BADGES_LATE_MS),
-            );
-          }
+          if (before.length > 0) fade(path);
         }
         setError(null);
       } catch (cause) {
@@ -552,7 +585,7 @@ function WorkspaceTree({
         if (started === generation.current && !quiet) setLoading(false);
       }
     },
-    [host, workspace, put, badge, confirmed],
+    [host, workspace, put, fade, confirmed],
   );
 
   useEffect(() => {
@@ -617,6 +650,7 @@ function WorkspaceTree({
       void readChanged();
     };
 
+    for (const path of until.keys()) fade(path);
     readAll();
     const off = onAppEvent((envelope) => {
       const seen = workspaceChanges(envelope.event, workspace);
@@ -646,14 +680,16 @@ function WorkspaceTree({
       generation.current += 1;
       pending.current = new Set();
       awaited.current.clear();
-      for (const path of [...fading.current.keys()]) confirmed(path);
+      // Their time goes on, and is kept with the tree.
+      for (const timer of fading.current.values()) clearTimeout(timer);
+      fading.current.clear();
       if (timer) clearTimeout(timer);
       if (finding) clearTimeout(finding);
       off();
       release();
       stop();
     };
-  }, [host, workspace, load, confirmed]);
+  }, [host, workspace, load, fade, until]);
 
   // The tree asks for a folder's children only the first time it opens. One
   // whose rows were forgotten, or whose answer a reconnect dropped, is asked
