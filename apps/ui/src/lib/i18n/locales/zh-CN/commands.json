@@ -97,6 +97,9 @@
     "empty": "没有匹配的命令。试试对话标题、主机名或命令。",
     "searchOlder": "搜索更早的消息",
     "searchedNewest": "仅搜索了最新的消息",
+    "searching": "正在搜索消息…",
+    "searchAgain": "重新搜索消息",
+    "searchFailed": "部分消息未能搜索",
     "groups": {
       "thisThread": "当前对话",
       "threads": "对话",

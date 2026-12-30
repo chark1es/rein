@@ -427,7 +427,7 @@ The desktop app quits with `⌘Q` (the macOS app menu) or `Ctrl+Q` (Windows and 
 
 A shortcut's letter is the one the keyboard layout types, so `⌘V` is paste on Dvorak and `Ctrl+A` is select all on AZERTY; the same goes for punctuation without Shift or Option. The key's place on a US keyboard counts where the layout has no Latin letter (Cyrillic, Greek), where Shift or Option changes the character, and for digits (ADR-261). On macOS the window-capture shortcut goes by place, as the system registers it.
 
-Keys that edit text rather than run commands: `↵` sends, `⇧↵` adds a line (with Settings → Chat → **Enter inserts a new line**, `↵` adds a line and `⌘↵` sends; an on-screen keyboard's `↵` always adds a line and the Send button sends, ADR-180), `↑` on the first line recalls an earlier prompt (`↓` walks forward and restores what you were typing), `@` opens the mention picker (files, threads, projects, models), `/` at the start of the box opens the command menu, `#` at the start of a word opens the pull request picker, `↑`/`↓` move inside a menu, `↵` or `Tab` inserts the highlighted row or runs the highlighted command, and `Esc` closes a menu or overlay (or leaves Settings). The new-thread draft is the same composer and takes the same keys ([composer.md](composer.md)). In the IDE, `⌘S` saves and `⌘⇧F` searches files.
+Keys that edit text rather than run commands: `↵` sends, `⇧↵` adds a line (with Settings → Chat → **Enter inserts a new line**, `↵` adds a line and `⌘↵` sends; an on-screen keyboard's `↵` always adds a line and the Send button sends, ADR-180), `↑` on the first line recalls an earlier prompt (`↓` walks forward and restores what you were typing), `@` opens the mention picker (files, threads, projects, models), `/` at the start of the box opens the command menu, `#` at the start of a word opens the pull request picker, `↑`/`↓` move inside a menu, `↵` or `Tab` inserts the highlighted row or runs the highlighted command, and `Esc` closes a menu or overlay (or leaves Settings). The new-thread draft is the same composer and takes the same keys ([composer.md](composer.md)). In the IDE, `⌘S` saves and `⌘⇧F` searches files. Another search there keeps the last matches on screen, dimmed and out of reach, until its first ones arrive.
 
 ### Command palette
 
@@ -441,6 +441,8 @@ One Escape closes it, even with a query typed, and focus returns to where it was
 model, and, on a daemon that reports `thread_search`, message text and linked pull requests;
 `"exact phrase"` keeps words together, and accents on Latin letters are ignored. Message search
 reads the newest messages first; when older ones remain, **Search older messages** continues.
+While messages are still searched the palette says so rather than that nothing matches, and when
+they could not all be read, **Search messages again** goes on from where it failed.
 A message that **Edit from here** removed is never found (ADR-263).
 Recent searches show while the box is empty (per device), and a message match opens the thread
 with find on the matching words (ADR-110).

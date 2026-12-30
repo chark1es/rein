@@ -97,6 +97,9 @@
     "empty": "No commands match that. Try a thread title, a host name, or a command.",
     "searchOlder": "Search older messages",
     "searchedNewest": "Only the newest messages were searched",
+    "searching": "Searching messages…",
+    "searchAgain": "Search messages again",
+    "searchFailed": "Not all messages could be searched",
     "groups": {
       "thisThread": "This thread",
       "threads": "Threads",
