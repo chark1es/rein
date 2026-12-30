@@ -103,7 +103,9 @@ describe("Changes Revert buttons", () => {
     await render(panel([modified, other], planRevert, [modified.path]));
     const held = revertButton("edited.ts");
     expect(held?.getAttribute("aria-disabled")).toBe("true");
-    expect(held?.getAttribute("aria-description")).toContain("Revert waits for the new diff");
+    expect(held?.getAttribute("aria-description")).toContain(
+      "Revert waits until both show the same one",
+    );
     act(() => held?.click());
     expect(planRevert).not.toHaveBeenCalled();
     expect(revertButton("other.ts")?.getAttribute("aria-disabled")).toBeNull();

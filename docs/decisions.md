@@ -22068,14 +22068,18 @@ That accident was also the only thing that kept the tab current.
    failed too: what went wrong stays until there is an answer. A commit changes no file, so with "vs HEAD" on
    screen the daemon's word that git's state changed refreshes as well. A diff does not say which
    bytes it read, so a file changed after its list and changed back before the next would keep the wrong
-   diff. One read while a turn runs is therefore read once more after the turn ends. A diff that carried
-   the etags it was read at would need no such second read.
+   diff. One read while a turn runs is therefore read once more after the turn ends. A daemon with
+   `hello.diff_etags` names the version each diff was made from (`FsDiff.after_etag`), and there a diff of the
+   listed version needs no second read. One of another version means that the list is behind, so both are read
+   again: once for each such version, at least two seconds after the last list.
 4. **A refresh nobody asked for does not switch Revert off.** The plan is still frozen from the list on
    screen, for its own thread, turn and client, and the daemon still compares each file with the etag
    shown, so a file that moved since is refused. That is not enough while an older diff is still on screen:
-   the list's new etag would be accepted, and edits nobody was shown would be gone. So each diff keeps the
-   version it was read for. While the list has another one, because the new diff is on its way or could not be
-   read, Revert waits for that file, says why, and "Revert all" leaves it out and counts it. A first load,
+   the list's new etag would be accepted, and edits nobody was shown would be gone. So Revert goes by one rule
+   (`showsListed`), wherever the diff came from: the version it was made from has to be the listed one. A diff
+   that names none is shown and not reverted by. With an older daemon the version it was asked for stands in. While
+   they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
+   and "Revert all" leaves it out and counts it. A first load,
    or a reload after a revert, still switches Revert off until it lands.
 5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the

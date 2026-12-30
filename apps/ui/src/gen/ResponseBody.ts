@@ -664,6 +664,10 @@ terminal_paste_ack?: boolean,
  */
 workspace_updates?: boolean, 
 /**
+ * Whether a file's diff names the version it was made from (`FsDiff.after_etag`).
+ */
+diff_etags?: boolean, 
+/**
  * Message identities, progressive file lists and branch pages (ADR-314).
  */
 search_details?: boolean, 

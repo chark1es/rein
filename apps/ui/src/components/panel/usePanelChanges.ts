@@ -11,6 +11,7 @@ import {
   loadTurnChanges,
   type RevertPlan,
   revertFiles,
+  showsListed,
   takeChangesTurn,
   waitingChangesTurn,
 } from "@/features/changes/store";
@@ -71,9 +72,9 @@ export type PanelChanges = {
    */
   actionable: boolean;
   /**
-   * Files whose diff on screen is of another version than the list: the new diff
-   * is on its way, or could not be read. Revert waits for it, since it would
-   * discard edits nobody was shown.
+   * Files whose diff on screen is of another version than the list, by
+   * {@link showsListed}: the new diff is on its way, or could not be read. Revert
+   * waits for it, since it would discard edits nobody was shown.
    */
   moved: ReadonlySet<string>;
   /**
@@ -129,7 +130,8 @@ function sameDiff(a: FsDiff | null | undefined, b: FsDiff | null): boolean {
     a.binary === b.binary &&
     a.too_large === b.too_large &&
     a.old_path === b.old_path &&
-    a.baseline === b.baseline
+    a.baseline === b.baseline &&
+    a.after_etag === b.after_etag
   );
 }
 
@@ -280,6 +282,8 @@ export function usePanelChanges(
   const run = useRef(0);
   /** What was known when the newest list was asked for. */
   const asked = useRef({ at: 0, work: "", recheck: 0 });
+  /** The next read is because a file moved after its list; it may go on moving. */
+  const chasing = useRef(false);
   const now = useLatest({ work, recheck });
 
   const read = useCallback(
@@ -294,6 +298,7 @@ export function usePanelChanges(
         return;
       }
       asked.current = { at: Date.now(), ...now.current };
+      chasing.current = false;
       setReading(kind);
       if (kind === "load") setError(null);
       loadTurnChanges((request) => source.client.request(request), place, turnId)
@@ -362,7 +367,8 @@ export function usePanelChanges(
     if (before.work === work && !returned) return;
     // Hidden, one list is enough for the tab's count.
     if (!live && (hasList || !returned)) return;
-    const wait = isRunning(work) ? Math.max(0, before.at + REFRESH_MS - Date.now()) : 0;
+    const paced = isRunning(work) || chasing.current;
+    const wait = paced ? Math.max(0, before.at + REFRESH_MS - Date.now()) : 0;
     const timer = setTimeout(() => read(hasAnswer ? "refresh" : "load"), wait);
     return () => clearTimeout(timer);
   }, [reading, diffsLoading, place, turnId, work, recheck, live, hasList, hasAnswer, read]);
@@ -382,7 +388,7 @@ export function usePanelChanges(
   }, [live, place, reported, turnId, work, machine]);
 
   // Files stay wanted once they were near: scrolling back shows them at once.
-  const nearScope = JSON.stringify([machine, threadId, turnId]);
+  const nearScope = JSON.stringify([keeper, threadId, turnId]);
   const [nearSeen, setNearSeen] = useState({ scope: "", paths: NO_PATHS });
   const near = nearSeen.scope === nearScope ? nearSeen.paths : NO_PATHS;
   const showNear = useCallback(
@@ -400,25 +406,33 @@ export function usePanelChanges(
   /** `versions`: what each of these diffs was read for, by {@link versionOf}. */
   const [kept, setKept] = useState({ scope: "", diffs: NO_DIFFS, versions: NO_VERSIONS });
   const diffs = kept.scope === scope ? kept.diffs : NO_DIFFS;
+  const etags = owner?.client.diffEtagsSupported === true;
   // Where no diff is drawn (the IDE), the list is what the person sees.
   const moved = useMemo(() => {
     const files = wantedKey === "none" || kept.scope !== scope ? [] : (listed?.files ?? []);
     const paths = files
-      .filter((file) => kept.diffs[file.path] && kept.versions[file.path] !== versionOf(file))
+      .filter((file) => {
+        const diff = kept.diffs[file.path];
+        const asked = kept.versions[file.path] === versionOf(file);
+        return diff && !showsListed(diff, file, { etags, asked });
+      })
       .map((file) => file.path);
     return paths.length === 0 ? NO_PATHS : new Set(paths);
-  }, [wantedKey, kept, scope, listed]);
+  }, [wantedKey, kept, scope, listed, etags]);
   /**
-   * Per path, the version of the file its diff was read for. A diff does not say
-   * which bytes it read: while an agent works, a file can change after its list
-   * and be changed back before the next. So one read then is `passing`, good
-   * until the turn has ended, and read once more after that.
+   * Per path, the version of the file its diff was read for. The diff of an older
+   * daemon does not say which bytes it read: while an agent works, a file can
+   * change after its list and be changed back before the next. So one read then is
+   * `passing`, good until the turn has ended, and read once more after that. One
+   * that is `proven` names the version the list does.
    */
   const have = useRef({
     scope: "",
-    read: new Map<string, { version: string; passing: boolean }>(),
-    /** The list a file's diff could not be read under; the next one retries. */
+    read: new Map<string, { version: string; passing: boolean; proven: boolean }>(),
+    /** The list a file's diff was not read for; the next one retries. */
     failed: new Map<string, number>(),
+    /** The versions that a list was read again for, each once. */
+    chased: new Set<string>(),
   });
   /** Reads on their way, by comparison and version: a longer list joins them. */
   const reads = useRef(new Map<string, { work: string; diff: Promise<FsDiff | null> }>());
@@ -428,9 +442,9 @@ export function usePanelChanges(
       return;
     }
     if (have.current.scope !== scope) {
-      have.current = { scope, read: new Map(), failed: new Map() };
+      have.current = { scope, read: new Map(), failed: new Map(), chased: new Set() };
     }
-    const { read: done, failed } = have.current;
+    const { read: done, failed, chased } = have.current;
     const files = new Map(listed.files.map((file) => [file.path, file]));
     for (const path of done.keys()) if (!files.has(path)) done.delete(path);
     // An etag names a file's bytes, but says nothing about HEAD's: a commit
@@ -446,7 +460,8 @@ export function usePanelChanges(
     const working = isRunning(now.current.work);
     const isRead = (file: FsTurnFile) => {
       const last = done.get(file.path);
-      return last?.version === version(file) && (working || !last.passing);
+      if (last?.version !== version(file)) return false;
+      return etags ? last.proven : working || !last.passing;
     };
     const stale = drawn.flatMap((file) =>
       file && !isRead(file) && failed.get(file.path) !== round ? [file.path] : [],
@@ -516,10 +531,21 @@ export function usePanelChanges(
         const file = files.get(path);
         if (diff && file) {
           const since = began.get(path) ?? "";
-          const passing = isRunning(since) || since !== now.current.work;
-          done.set(path, { version: version(file), passing });
+          const proven = etags && showsListed(diff, file, { etags, asked: true });
+          const passing = etags ? !proven : isRunning(since) || since !== now.current.work;
           const key = keyOf(file);
           if (key) rememberTurnDiff(key, diff, passing);
+          if (proven || !etags) done.set(path, { version: version(file), passing, proven });
+          else {
+            // It moved after its list, which is behind now: both are read again.
+            failed.set(path, round);
+            const seen = JSON.stringify([path, file.after_etag, diff.after_etag]);
+            if (!chased.has(seen)) {
+              chased.add(seen);
+              chasing.current = true;
+              setRecheck((value) => value + 1);
+            }
+          }
         } else failed.set(path, round);
         const readFor = file ? versionOf(file) : "";
         setKept((current) => {
@@ -543,7 +569,7 @@ export function usePanelChanges(
     return () => {
       cancelled = true;
     };
-  }, [owner, keeper, place, listed, mode, wantedKey, near, round, scope]);
+  }, [owner, keeper, place, listed, mode, wantedKey, near, round, scope, etags]);
 
   const reload = useCallback(() => setNonce((value) => value + 1), []);
 
