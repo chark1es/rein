@@ -231,11 +231,41 @@ async fn a_fresh_session_run_is_refused_while_messages_are_held() {
 
 fn scheduled_run(task: &str, model: &str) -> ScheduledRun {
     ScheduledRun {
+        provider: Some((HarnessKind::ClaudeCode, None)),
         task_id: rein_protocol::ScheduleTaskId::new(task),
         model: model.into(),
         reasoning_effort: None,
         fast: None,
     }
+}
+
+#[tokio::test]
+async fn a_task_rechecks_the_agent_after_waiting_for_the_switch_gate() {
+    let workspace = tempfile::tempdir().unwrap();
+    let host = HostId::new("host_test");
+    let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+    let manager = open_test_manager(fake, host.clone()).await;
+    let mut events = manager.subscribe();
+    let id = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .unwrap()
+        .thread_id;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let handle = manager.inner.handle(&id).await.unwrap();
+    let gate = handle.lock().await.switch_lock.clone();
+    let switching = gate.lock().await;
+    let run = scheduled_run("task", "fake-model");
+    let send = manager.send_scheduled_message(&id, "private prompt".into(), None, run, None);
+    tokio::pin!(send);
+    // Hold the switch through the first read. Change only the agent
+    // before the accepting lock is reacquired.
+    assert!(futures::poll!(&mut send).is_pending());
+    handle.lock().await.meta.agent_id = Some("replacement".into());
+    drop(switching);
+    assert!(matches!(send.await, Err(ManagerError::Conflict(_))));
+    assert_eq!(prompts.get().len(), 1);
+    manager.shutdown().await;
 }
 
 /// A held queue keeps one run per task, with the newer prompt, and neither the

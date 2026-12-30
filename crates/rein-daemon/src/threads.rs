@@ -13328,6 +13328,40 @@ impl ThreadManager {
         .await
     }
 
+    // Check the destination under the lock that accepts a queue row
+    // or starts the turn. The switch gate can change it while we wait.
+    fn check_scheduled_send(
+        &self,
+        meta: &ThreadMeta,
+        scheduled: Option<&ScheduledRun>,
+    ) -> Result<(), ManagerError> {
+        if let Some(run) = scheduled {
+            if run
+                .provider
+                .as_ref()
+                .is_none_or(|(harness, agent)| meta.harness != *harness || &meta.agent_id != agent)
+            {
+                return Err(ManagerError::Conflict(
+                    "The thread's harness or agent changed. Update the task before sending its prompt.".into(),
+                ));
+            }
+            check_thread_controls(
+                meta.harness,
+                meta.runtime_mode,
+                run.reasoning_effort.as_deref(),
+                run.fast.unwrap_or(false),
+                &self.reported_efforts(meta.harness, &run.model),
+            )?;
+            if run.fast == Some(true) && meta.model_fast.get(&run.model) == Some(&false) {
+                return Err(ManagerError::Unsupported(format!(
+                    "model `{}` has no fast tier",
+                    run.model
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Sends one run of a scheduled task into the thread it continues
     /// (ADR-268).
     ///
@@ -14387,21 +14421,8 @@ impl ThreadManager {
                 "thread {thread_id} is still working"
             )));
         }
-        if let Some(run) = &scheduled {
-            let meta = &record.meta;
-            check_thread_controls(
-                meta.harness,
-                meta.runtime_mode,
-                run.reasoning_effort.as_deref(),
-                run.fast.unwrap_or(false),
-                &self.reported_efforts(meta.harness, &run.model),
-            )?;
-            if run.fast == Some(true) && meta.model_fast.get(&run.model) == Some(&false) {
-                return Err(ManagerError::Unsupported(format!(
-                    "model `{}` has no fast tier",
-                    run.model
-                )));
-            }
+        if record.active.is_some() {
+            self.check_scheduled_send(&record.meta, scheduled.as_ref())?;
         }
         if side_start.is_some() && record.active.is_some() {
             return Err(ManagerError::Conflict(
@@ -14552,6 +14573,7 @@ impl ThreadManager {
                 "thread {thread_id} is closed"
             )));
         }
+        self.check_scheduled_send(&record.meta, scheduled.as_ref())?;
         // Recheck under the same gate as the accepting append. A fresh
         // send cannot join a queue or replace a session doing other work.
         if fresh_session {
@@ -14957,8 +14979,11 @@ impl ThreadManager {
         if replaces_binding {
             record.replace_peer_binding(grant.as_ref());
         }
+        let previous_handoff = record.meta.handoff_pending;
         let previous_conversation = fresh_session.then(|| {
+            record.meta.handoff_pending = false;
             let previous = (
+                record.meta.pending_rewind.take(),
                 record.meta.resume_id.take(),
                 record.meta.agent_fingerprint.take(),
                 record.meta.instructions.clone(),
@@ -14983,7 +15008,6 @@ impl ThreadManager {
             active.schedule = scheduled.as_ref().map(|run| run.task_id.clone());
         }
         let turn_id = dispatch.turn_id.clone();
-        let previous_handoff = record.meta.handoff_pending;
         if let Some((chain, native)) = continuation {
             // Recorded with the turn, so a restart that cuts this one short
             // too counts it as the same work (ADR-117).
@@ -15083,7 +15107,9 @@ impl ThreadManager {
                 if side_start.is_some() {
                     record.meta.start_id = None;
                 }
-                if let Some((resume_id, fingerprint, instructions)) = previous_conversation {
+                if let Some((pending, resume_id, fingerprint, instructions)) = previous_conversation
+                {
+                    record.meta.pending_rewind = pending;
                     record.meta.resume_id = resume_id;
                     record.meta.agent_fingerprint = fingerprint;
                     record.meta.instructions = instructions;
@@ -40834,10 +40860,15 @@ mod tests {
     async fn a_failed_fresh_run_cannot_give_back_a_conversation_an_edit_removed() {
         let workspace = tempfile::tempdir().unwrap();
         let host = HostId::new("host_test");
-        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+        let manager = open_test_manager(fake, host.clone()).await;
         let mut events = manager.subscribe();
         let created = manager
-            .create_thread(new_thread(host, workspace.path(), "keep"))
+            .create_thread(new_thread(
+                host,
+                workspace.path(),
+                "earlier private context",
+            ))
             .await
             .unwrap();
         let thread = &created.thread_id;
@@ -40879,6 +40910,20 @@ mod tests {
                 .resume_id
                 .is_none()
         );
+        let fresh = manager
+            .send_message_fresh(thread, "plain run".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &fresh.turn_id).await,
+            TurnStatus::Completed
+        );
+        let sent = prompts.get();
+        let last = sent.last().unwrap();
+        assert!(last.contains("plain run"));
+        assert!(!last.contains("earlier private context"), "{last}");
+        let saved = thread_row(&manager, thread).await;
+        assert!(saved.pending_rewind.is_none() && !saved.handoff_pending);
         manager.shutdown().await;
     }
 

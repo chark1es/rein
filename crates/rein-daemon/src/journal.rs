@@ -959,6 +959,9 @@ impl StoredQueuedMessage {
 /// work ahead of it runs as it was sent.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScheduledRun {
+    /// The harness and ACP agent the task selected. Absent on old queue rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<(HarnessKind, Option<String>)>,
     /// The task.
     pub task_id: ScheduleTaskId,
     /// The model the run asks for.

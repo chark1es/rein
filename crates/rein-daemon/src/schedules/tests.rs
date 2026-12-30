@@ -5203,6 +5203,25 @@ async fn an_unaccepted_manual_request_survives_without_spending_the_clock_slot()
 }
 
 #[tokio::test]
+async fn an_existing_thread_cannot_take_a_task_for_another_provider() {
+    for destination in [
+        ScheduleDestination::ContinueThread,
+        ScheduleDestination::FreshSession,
+    ] {
+        let (harness, prompts) = FakeHarness::new().with_sent_prompts();
+        let f = fixture(harness, Arc::new(ManualClock::at(Utc::now()))).await;
+        let id = a_finished_thread(&f).await;
+        let mut task = draft(&f.workspace_path, every_minute(), destination);
+        task.harness = HarnessKind::Codex;
+        let task = f.service.create_for_thread(task, id.clone()).await.unwrap();
+        let error = f.service.run_now(&task.task_id).await.unwrap_err();
+        assert!(error.to_string().contains("harness or agent"), "{error}");
+        assert_eq!(prompts.get().len(), 1);
+        assert_eq!(f.manager.thread_queue_len(&id).await, Some(0));
+    }
+}
+
+#[tokio::test]
 async fn a_cancelled_launch_cannot_change_an_idle_threads_session_or_settings() {
     for destination in [
         ScheduleDestination::ContinueThread,

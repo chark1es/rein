@@ -1934,6 +1934,7 @@ impl ScheduleService {
         };
         let manager = &self.inner.manager;
         let run = ScheduledRun {
+            provider: Some((task.harness, task.agent_id.clone())),
             task_id: task.task_id.clone(),
             model: task.model.clone(),
             reasoning_effort: task.reasoning_effort.clone(),
