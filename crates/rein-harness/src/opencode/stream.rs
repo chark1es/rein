@@ -846,15 +846,11 @@ impl StreamContext {
             .ok_or("the message list had no data")?;
         // A newer prompt or reply may already be running without its SSE
         // start. Never attach that execution's receipts to the held end.
-        let Some(index) = messages
+        let complete = messages
             .iter()
             .position(|m| matches!(m["type"].as_str(), Some("idle" | "user" | "assistant")))
-        else {
-            return Ok(Vec::new());
-        };
-        if messages[index]["type"] != "idle" {
-            return Ok(Vec::new());
-        }
+            .filter(|&index| messages[index]["type"] == "idle")
+            .map_or(&[][..], |index| &messages[index..]);
         if self.active_sessions().await?.contains(session) {
             return Ok(Vec::new());
         }
@@ -862,7 +858,9 @@ impl StreamContext {
         if parser.held_inbox().as_ref() != Some(&snapshot) {
             return Ok(Vec::new());
         }
-        Ok(parser.settle_inbox_history(&messages[index..]))
+        // An idle session with no saved end uses the same bounded wait
+        // as an idle page without proof of delivery.
+        Ok(parser.settle_inbox_history(complete))
     }
 
     /// A live end can beat its history write. Retry both missing rows and
@@ -1409,6 +1407,72 @@ mod tests {
         let events = reconcile_now(&ctx).await.unwrap();
         assert_eq!(ended(&events), [TurnStatus::Completed]);
         assert!(matches!(&events[0], HarnessEvent::TextDelta { text } if text == "saved"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_steer_does_not_hide_a_later_delivery_in_the_same_gap() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        parser.admission.begin("a".into(), "first".into());
+        parser.admission.begin("b".into(), "second".into());
+        parser.push_value(&own("session.execution.succeeded"));
+        let ctx = idle_history(
+            parser,
+            vec![
+                idle("succeeded", 400),
+                json!({"type":"assistant","content":[{"type":"text","text":"last answer"}]}),
+                json!({"type":"user","id":"b"}),
+                idle("failed", 300),
+                json!({"type":"user","id":"a"}),
+            ],
+        )
+        .await;
+        let events = reconcile_now(&ctx).await.unwrap();
+        assert!(
+            matches!(events.as_slice(), [
+            HarnessEvent::SteerReceipt { steer_id: first, accepted: true },
+            HarnessEvent::Error { .. },
+            HarnessEvent::SteerReceipt { steer_id: second, accepted: true },
+            HarnessEvent::TextDelta { text },
+            HarnessEvent::TurnCompleted { status: TurnStatus::Completed, .. }
+        ] if first == "first" && second == "second" && text == "last answer"),
+            "{events:?}"
+        );
+        assert!(lock(&ctx.parser).held_inbox().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_empty_idle_inbox_with_an_unfinished_history_page_stops_polling() {
+        for page in [
+            vec![],
+            vec![json!({"type":"user","id":"steer"}), idle("succeeded", 150)],
+        ] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_send(100);
+            parser.admission.begin("steer".into(), "tag".into());
+            parser.push_value(&own("session.execution.succeeded"));
+            let ctx = idle_history(parser, page).await;
+            for _ in 0..2 {
+                assert!(reconcile_now(&ctx).await.unwrap().is_empty());
+            }
+            let events = reconcile_now(&ctx).await.unwrap();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [
+                        HarnessEvent::Notice { .. },
+                        HarnessEvent::TurnCompleted {
+                            status: TurnStatus::Completed,
+                            ..
+                        }
+                    ]
+                ),
+                "{events:?}"
+            );
+            assert!(lock(&ctx.parser).take_reconcile_request().is_none());
+        }
     }
 
     #[test]

@@ -587,7 +587,7 @@ impl OpenCodeParser {
         self.apply_end(&json!({
             "type":"session.execution.failed",
             "data":{"error":{"message":"OpenCode reported an end, but its session status could not be checked. Check the session before sending again."}}
-        }))
+        }), false)
     }
 
     pub(super) fn checking_end(&self) -> bool {
@@ -614,17 +614,17 @@ impl OpenCodeParser {
         let Some(event) = self.unconfirmed.take() else {
             return Vec::new();
         };
-        self.apply_end(&event)
+        self.apply_end(&event, false)
     }
 
-    fn apply_end(&mut self, event: &Value) -> Vec<HarnessEvent> {
+    fn apply_end(&mut self, event: &Value, from_history: bool) -> Vec<HarnessEvent> {
         let mut events: Vec<_> = self.flush_resumed_text().into_iter().collect();
         events.extend(self.on_event(
             event["type"].as_str().unwrap_or_default(),
             &event["data"],
             created_ms(event),
         ));
-        self.admission.observe(Vec::new(), &mut events);
+        self.admission.observe_end(&mut events, from_history);
         events
     }
 
@@ -796,7 +796,7 @@ impl OpenCodeParser {
         Some(HarnessEvent::TextDelta { text })
     }
 
-    /// A success can close the parser turn while its completion still
+    /// An execution can close the parser turn while its completion still
     /// waits for inbox receipts. Snapshot both the execution and its writes.
     pub(super) fn held_inbox(&self) -> Option<(u64, Vec<String>)> {
         (self.turn_done
@@ -856,7 +856,11 @@ impl OpenCodeParser {
             // A failed execution may fill the page without identifying the
             // steer. Give history time to catch up, then release only the
             // verified completion and leave unproven deliveries uncertain.
-            if events.is_empty() && messages[0]["outcome"] != "succeeded" {
+            if events.is_empty()
+                && messages
+                    .first()
+                    .is_none_or(|end| end["outcome"] != "succeeded")
+            {
                 self.status_errors += 1;
                 if self.status_errors < STATUS_ATTEMPTS {
                     return events;
@@ -918,7 +922,7 @@ impl OpenCodeParser {
             return events;
         };
         let mut events = self.recover_before_end(probe, end);
-        events.extend(self.apply_end(&event));
+        events.extend(self.apply_end(&event, true));
         self.recovered = true;
         events
     }
