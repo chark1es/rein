@@ -540,7 +540,8 @@ describe("review comments kept on this device", () => {
       moveTo7(other);
       const { changed, text } = await press(other);
       expect(changed).toBe(0);
-      expect(text).toContain("Comment: Saved there");
+      // One comment, with what each window saved.
+      expect(text).toContain("Comment: All of the new words\n\nSaved there");
     });
 
     /** Saves the comment where it was begun, unheard by the other window. */
@@ -563,10 +564,10 @@ describe("review comments kept on this device", () => {
         timeout: 2_000,
       });
       other.editReviewComment(id, null);
-      expect(shown(other)).toEqual(["Saved there"]);
+      expect(shown(other)).toEqual(["All of the new words\n\nSaved there"]);
       const { changed, text } = await press(other);
       expect(changed).toBe(0);
-      expect(text).toContain("Comment: Saved there");
+      expect(text).toContain("Comment: All of the new words\n\nSaved there");
       expect(text).not.toContain("and then some");
     });
 
@@ -619,6 +620,43 @@ describe("review comments kept on this device", () => {
       expect((await press(other)).text).toContain("Comment: Typed there");
       expect(edit()).toBe("Typed there");
     });
+  });
+
+  it("saved in two windows at once are one comment in both, with the words of each", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    await settled();
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const other = await otherWindow();
+    updateReviewComment(id, "Make it const");
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+    const stored = () =>
+      [...(idb.rows("rein-kept-work", "work")?.values() ?? [])].map((row) => row.text);
+    await vi.waitFor(() => expect(stored()).toEqual(["Make it const"]), { timeout: 2_000 });
+    other.updateReviewComment(id, "Rename it");
+    const joined = "Make it const\n\nRename it";
+    await vi.waitFor(() => expect(stored()).toEqual([joined]), { timeout: 3_000 });
+    expect(other.listReviewComments(thread, HOST).map(({ text }) => text)).toEqual([joined]);
+    // This window hears of it when it asks, and then has the same one comment.
+    expect(await claimReviewComments(listReviewComments(thread, HOST))).toMatchObject({
+      mine: [],
+      changed: 1,
+    });
+    await vi.waitFor(() => expect(words()).toEqual([joined]));
+  });
+
+  it("saved in one window do not go when their edit was open in another, and is saved too", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    await settled();
+    const other = await otherWindow();
+    other.editReviewComment(id, "Rename it");
+    updateReviewComment(id, "Make it const");
+    const shown = () => other.listReviewComments(thread, HOST).map(({ text }) => text);
+    await vi.waitFor(() => expect(shown()).toEqual(["Make it const"]), { timeout: 2_000 });
+    other.updateReviewComment(id, "Rename it");
+    other.editReviewComment(id, null);
+    expect(shown()).toEqual(["Make it const\n\nRename it"]);
   });
 
   it("show how their edit goes on where another window had read it, untouched", async () => {

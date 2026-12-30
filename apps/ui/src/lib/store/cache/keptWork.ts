@@ -826,6 +826,11 @@ type Options<T> = {
    * waits to be stored has.
    */
   hasOwnWords?: (parts: readonly string[]) => boolean;
+  /**
+   * A value of this window could not be stored beside `theirs`, which another one put
+   * there unseen. Answering true takes that row: what is written then goes in its place.
+   */
+  onConflict?: (hostKey: string, parts: string[], theirs: T) => boolean;
   /** A value of this window is stored, or another one had stored the same. */
   onStored?: (hostKey: string, parts: string[], value: T) => void;
   /** The claim of another window on an entry ran out, and it is still there. */
@@ -852,6 +857,7 @@ export function createKeptWork<T>(
     onElsewhere,
     partOf,
     hasOwnWords,
+    onConflict,
     onStored,
     onReleased,
     onDiscard,
@@ -960,7 +966,7 @@ export function createKeptWork<T>(
     const value = isAllowed ? given : null;
     return inTurn(async ({ backend }) => {
       let settled = false;
-      const out: { key?: string; mark?: Mark } = {};
+      const out: { key?: string; mark?: Mark; conflict?: IndexRow } = {};
       const parts = partsOf(key)?.parts ?? [];
       const said = value === null ? null : split(value, parts);
       const print = said === null ? undefined : printOf(said);
@@ -1009,7 +1015,10 @@ export function createKeptWork<T>(
         // While it is handed on nobody changes it. It is tried again.
         if (takenFor(markOf(whole ?? key)) > 0) return null;
         if (there && !isOurs) {
-          if (print === undefined || there.print !== print) return null;
+          if (print === undefined || there.print !== print) {
+            out.conflict = there;
+            return null;
+          }
           // Another window stored the very same: that row is this one's as well.
           settled = true;
           sameAs = there.revision;
@@ -1063,6 +1072,14 @@ export function createKeptWork<T>(
         onStored?.(owner.hostKey, parts, value);
       }
       if (out.key && out.mark) ended(out.key, out.mark);
+      if (out.conflict && onConflict) {
+        const { revision: unseen } = out.conflict;
+        const row = await backend.get<WorkRow>("work", key);
+        const theirs = row ? join(row) : null;
+        if (theirs !== null && onConflict(owner.hostKey, parts, theirs)) {
+          seen.set(key, { revision: unseen, owner });
+        }
+      }
       return settled;
     });
   }
