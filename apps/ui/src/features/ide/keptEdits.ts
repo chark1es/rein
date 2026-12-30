@@ -126,17 +126,25 @@ export function bindEdits(
   return edits.list(owner, [place.host, place.path]);
 }
 
+/**
+ * Tabs just as they were kept. They are stored already, with the day they were
+ * last changed: opening the IDE is no change, and must not start their month anew.
+ */
+const asKept = new WeakSet<IdeTab>();
+
 /** The tab a kept edit comes back as. What its file holds now is not known yet. */
 export function tabFromKept(key: string, path: string, kept: KeptEdit): IdeTab {
   const { branch, ...edit } = kept;
   if (branch !== null) begunOn.set(editOf(key, path), branch);
-  return {
+  const tab: IdeTab = {
     ...createTab(path),
     ...edit,
     unsettled: true,
     loading: false,
     diskRevision: nextDiskRevision(),
   };
+  asKept.add(tab);
+  return tab;
 }
 
 function isSameEdit(a: IdeTab, b: IdeTab): boolean {
@@ -186,8 +194,8 @@ export function keepEdits(key: string, before: readonly IdeTab[], now: readonly 
       if (was && isDirty(was)) edits.remove(owner, partsOf(place, tab.path));
       continue;
     }
-    // One that came back is stored already, with the day it was last changed.
-    const isStored = was ? isSameEdit(was, tab) : edits.holds(owner, partsOf(place, tab.path));
+    const isStored =
+      was && !asKept.has(tab) ? isSameEdit(was, tab) : edits.holds(owner, partsOf(place, tab.path));
     if (!isStored) keepEdit(key, owner, place, tab);
   }
   for (const [path, tab] of left) {

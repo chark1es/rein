@@ -22567,6 +22567,9 @@ covered only a browser tab, and not a process that is killed.
    the row it read or wrote. When two hold different text for one file, the first keeps the row and the
    second asks before it is left. A comment is claimed in a transaction before it is sent, so only one
    window sends it. Its row goes, by its id, once the draft that has it is stored.
+   Within a window a removal wins over every write asked for before it: an entry has one latest word, the
+   database hears them in order, and a row the window wrote is its own even when the answer to the write
+   was lost. Bringing work back is no change, so it does not start the month anew.
 7. **Work that may hold a secret is not kept** (`secretWork.ts`): one rule for edits, quotes and comments,
    on every name a file has and on the text. Saved threads replace a secret and keep the rest, but an
    edit with a part replaced would be saved over the real file. The rule leaves out more than it must.

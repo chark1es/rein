@@ -19,7 +19,7 @@ import type {
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 import { forgetLongRefused, forgetSavedThreads } from "@/lib/store/cache/instance";
-import { noteWorkOwner, resetKeptWorkForTests, useUnsentWork } from "@/lib/store/cache/keptWork";
+import { resetKeptWorkForTests, useUnsentWork } from "@/lib/store/cache/keptWork";
 import { endRefusals, noteAccepted, noteRefusal, REFUSED_KEEP_MS } from "@/lib/store/refusals";
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import { reachDaemon } from "@/test/workOwner";
@@ -2751,6 +2751,9 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     await act(async () => latest?.setTabContent(path, mine));
   }
 
+  /** The connections' hellos after a page is opened. */
+  let hello: () => void;
+
   /** The page goes, with everything in its memory, and the IDE is opened again. */
   async function reload(): Promise<void> {
     window.dispatchEvent(new Event("pagehide"));
@@ -2758,6 +2761,8 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     for (const root of roots) act(() => root.unmount());
     roots = [];
     ideCacheForTests().clear();
+    await resetKeptWorkForTests();
+    hello();
     state.requests = [];
     latest = null;
     await mount();
@@ -2771,15 +2776,17 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     return event.defaultPrevented;
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    ideCacheForTests().clear();
+    // What the last case left waiting never reaches this one's database.
+    await resetKeptWorkForTests();
     localStorage.clear();
     idb = fakeIndexedDb();
     vi.stubGlobal("indexedDB", idb.factory);
-    resetKeptWorkForTests();
-    ideCacheForTests().clear();
     workspace.computer = null;
     state.checkEtags = true;
-    reachDaemon("journal:a");
+    hello = () => void reachDaemon("journal:a");
+    hello();
   });
 
   afterEach(() => {
@@ -2803,9 +2810,27 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     await act(async () => expect(await latest?.saveTab("a.ts")).toBe(true));
     expect(state.files["a.ts"]).toBe("mine\n");
     await reload();
-    expect(tab("a.ts")).toBeUndefined();
+    // The IDE opens a first file by itself, which is this one: as it is on disk.
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
     expect(tab("b.ts")?.content).toBe("mine too\n");
-    expect(rows()).toHaveLength(1);
+    expect(rows()).toEqual([expect.stringContaining("b.ts")]);
+  });
+
+  it("does not take opening the IDE for a change of what it brings back", async () => {
+    const kept = () => [...(idb.rows("rein-kept-work", "workIndex")?.values() ?? [])];
+    await edit("a.ts", "one\n", "mine\n");
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    const [before] = kept();
+    expect(before).toMatchObject({ kind: "ide-edit" });
+    for (let opened = 0; opened < 2; opened += 1) {
+      await reload();
+      expect(tab("a.ts")?.content).toBe("mine\n");
+    }
+    window.dispatchEvent(new Event("pagehide"));
+    await settled();
+    // The same row, so its 30 days run from the last change.
+    expect(kept()).toEqual([before]);
   });
 
   it("never writes over a file that changed since: it says so, and a save asks", async () => {
@@ -2855,7 +2880,7 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     await edit("a.ts", "one\n", "mine\n");
     window.dispatchEvent(new Event("pagehide"));
     await settled();
-    act(() => void noteWorkOwner(null, null, () => false));
+    hello = () => undefined;
     await reload();
     await waitFor(() => tab("a.ts")?.loading === false);
     expect(tab("a.ts")?.content).toBe("one\n");
@@ -2866,8 +2891,11 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
   });
 
   it("keeps them apart from the same path on another computer", async () => {
-    reachDaemon("journal:a", "machine:m_1");
-    reachDaemon("journal:b", "machine:m_2");
+    hello = () => {
+      reachDaemon("journal:a", "machine:m_1");
+      reachDaemon("journal:b", "machine:m_2");
+    };
+    hello();
     workspace.computer = "machine:m_1";
     await edit("a.ts", "one\n", "mine\n");
     window.dispatchEvent(new Event("pagehide"));

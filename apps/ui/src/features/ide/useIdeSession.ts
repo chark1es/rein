@@ -354,11 +354,20 @@ function remember(key: string, state: IdeState): void {
   askBeforeLeaving(IDE_CACHE.holdsEdits());
 }
 
-/** Changes a remembered workspace, on screen or not. */
+/**
+ * Changes a workspace on screen, or else the remembered one. Never both: a view
+ * remembers what it draws, and one that is still drawing an older state would
+ * take back what was remembered ahead of it.
+ */
 function applyTo(key: string, next: (current: IdeState) => IdeState): void {
-  const now = IDE_CACHE.get(key);
-  if (now) remember(key, next(now));
-  for (const view of VIEWS) if (view.key() === key) view.apply(next);
+  let shown = false;
+  for (const view of VIEWS) {
+    if (view.key() !== key) continue;
+    view.apply(next);
+    shown = true;
+  }
+  const kept = shown ? undefined : IDE_CACHE.get(key);
+  if (kept) remember(key, next(kept));
 }
 
 followKeptEdits(
@@ -503,17 +512,7 @@ export function useIdeSession(
    * moved to another one since, where the same path is another file, or have
    * left the IDE; the remembered state takes the reply then.
    */
-  const setStateFor = useCallback((key: string, next: (current: IdeState) => IdeState) => {
-    let shown = false;
-    for (const view of VIEWS) {
-      if (view.key() !== key) continue;
-      view.apply(next);
-      shown = true;
-    }
-    if (shown) return;
-    const kept = IDE_CACHE.get(key);
-    if (kept) remember(key, next(kept));
-  }, []);
+  const setStateFor = useCallback(applyTo, []);
 
   const patch = useCallback(
     (next: Partial<IdeState>) => {
@@ -2083,6 +2082,8 @@ export function useIdeSession(
     if (workspaceKey) noteBranch(workspaceKey, branch);
   }, [workspaceKey, branch]);
   const owner = useWorkOwner(workspace?.computer ?? null);
+  /** How often kept edits were put into the workspace shown. */
+  const [broughtBack, setBroughtBack] = useState(0);
   useEffect(() => {
     if (!owner || !workspaceKey || !workspaceHost || !workspacePath) return;
     let live = true;
@@ -2099,14 +2100,20 @@ export function useIdeSession(
         return tabFromKept(workspaceKey, path, value);
       });
       if (kept.length === 0) return;
-      remember(workspaceKey, withKeptTabs(now, kept));
       setStateFor(workspaceKey, (current) => withKeptTabs(current, kept));
-      void rescan();
+      setBroughtBack((times) => times + 1);
     });
     return () => {
       live = false;
     };
-  }, [owner, workspaceKey, workspaceHost, workspacePath, rescan, setStateFor]);
+  }, [owner, workspaceKey, workspaceHost, workspacePath, setStateFor]);
+  // Their files are read once the tabs are there to be read into.
+  const readAfter = useRef(0);
+  useEffect(() => {
+    if (readAfter.current === broughtBack) return;
+    readAfter.current = broughtBack;
+    void rescan();
+  }, [broughtBack, rescan]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: agentRetry retries a failed read after reconnect
   useEffect(() => {
