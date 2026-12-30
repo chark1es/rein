@@ -37,6 +37,7 @@ import {
 import { useWorkspaceFiles, type WorkspaceTarget } from "@/features/composer/workspaceFiles";
 import { useModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
+import { insertionPoint } from "@/lib/caret";
 import { useMultilineEnter } from "@/lib/chatSettings";
 import type { ComposerCommand } from "@/lib/composerCommands";
 import { caretOnFirstLine, movedPromptIndex, stepPromptHistory } from "@/lib/composerHistory";
@@ -609,8 +610,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const insertMention = () => {
     const element = inputRef.current;
     if (!element || !latest.current.menusEnabled) return;
-    const start = element.selectionStart ?? text.length;
-    const end = element.selectionEnd ?? start;
+    const { start, end } = insertionPoint(element);
     const next = insertMentionToken(text, start, end);
     change(next.value, next.caret);
     dismissed.current = null;
@@ -628,8 +628,9 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     (insert: string) => {
       const element = inputRef.current;
       const current = element?.value ?? latest.current.box.text;
-      const start = element?.selectionStart ?? current.length;
-      const end = element?.selectionEnd ?? start;
+      const { start, end } = element
+        ? insertionPoint(element)
+        : { start: current.length, end: current.length };
       const before = current.slice(0, start);
       const lead = before.length > 0 && !before.endsWith("\n") ? "\n\n" : "";
       const value = `${before}${lead}${insert}${current.slice(end)}`;

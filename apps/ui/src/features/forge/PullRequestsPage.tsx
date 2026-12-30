@@ -118,6 +118,7 @@ import {
   sameCode,
   sameCommit,
   sameSource,
+  unknownHead,
 } from "@/features/forge/reads";
 import { prKey, prRevision } from "@/features/forge/review/fingerprint";
 import { GuideBar, GuidePanel } from "@/features/forge/review/GuidePanel";
@@ -1761,6 +1762,8 @@ function PrDetail({
   const checkingTries = useRef(0);
   /** The next read may show the head it finds: the first one, and one the person asked for. */
   const takeHead = useRef(true);
+  /** Every commit a part of this page has named, so a late one is not taken for news. */
+  const heard = useRef(new Set<string>());
   /** Counts the reads of the pull request, so an older one never replaces a newer answer. */
   const detailRead = useRef(0);
   /** What the header's action on its way was sent with; the slot holds one at a time. */
@@ -1910,6 +1913,7 @@ function PrDetail({
     detailRead.current += 1;
     const read = detailRead.current;
     const from = stamp();
+    const known = [...heard.current];
     const current = () => !cancelled && read === detailRead.current && lands(from);
     setLoading(true);
     // What a read replaces stays on screen until it answers, an error too. Every
@@ -1921,10 +1925,11 @@ function PrDetail({
       .then((detail) => {
         if (!current()) return;
         const { base_branch: base } = detail.summary;
-        // The list can be ahead of a read that began with the press.
+        // The list can be ahead of a read that began with the press. Once the
+        // person asked for the commits there are now, the answer stands.
         const listed = seedNow.current;
         const forgeHead =
-          listed && listed.updated_at > detail.summary.updated_at
+          listed && from.round === 1 && listed.updated_at > detail.summary.updated_at
             ? (listed.head_sha ?? detail.summary.head_sha)
             : detail.summary.head_sha;
         const pinned = takeHead.current ? undefined : shown.current?.value?.summary.head_sha;
@@ -1938,6 +1943,9 @@ function PrDetail({
             base,
             baseSha: detail.base_sha,
             forgeHead,
+            passed: known.filter(
+              (head) => !sameCommit(head, forgeHead) && !sameCommit(head, value.summary.head_sha),
+            ),
           },
         });
         setRefused(false);
@@ -2051,19 +2059,13 @@ function PrDetail({
     };
   }, [api, repo, number, accountId, checksNonce, ready, stamp, lands, isOther]);
 
-  // Checks of another commit than the header's say nothing about it.
+  /** Checks of another commit than the header's say nothing about it. */
   const otherChecks =
     fresh &&
     run.read !== null &&
     header.read !== null &&
     sameCommit(header.read.head, header.read.forgeHead ?? null) &&
     !sameCommit(run.read.head, header.read.head);
-  useEffect(() => {
-    if (!otherChecks) return;
-    setChecksNonce((value) => value + 1);
-    // Checks of a newer commit are how the page often hears of it first.
-    setDetailNonce((value) => value + 1);
-  }, [otherChecks]);
 
   /** Counts the reads of the changed files, so a page asked for before a refresh is dropped. */
   const diffRead = useRef(0);
@@ -2125,6 +2127,11 @@ function PrDetail({
         const { read: had } = shownDiff.current;
         if (mayNotRead(cause) || !had || !sameSource(had, from) || !sameCode(had, from)) {
           setChange(NOTHING);
+        } else {
+          // They are, so what is decided over them does not wait for a Retry.
+          setChange((before) =>
+            before.read ? { ...before, read: { ...before.read, round: from.round } } : before,
+          );
         }
         setDiffError(errorMessage(cause));
       }
@@ -2229,6 +2236,11 @@ function PrDetail({
     let latestRead = 0;
     const show = (next: ForgeChecks, from: ReadStamp) => {
       if (!lands(from)) return;
+      const known = shown.current?.read?.passed ?? [];
+      if (known.some((head) => sameCommit(head, next.head_sha))) {
+        // The computer says so again after the header was read: ask it once more.
+        setDetailNonce((value) => value + 1);
+      }
       checksGeneration.current += 1;
       setRun({ value: next, read: { ...from, head: next.head_sha } });
       setChecksError(null);
@@ -2276,6 +2288,9 @@ function PrDetail({
     if (commentsError !== null) setCommentsNonce((value) => value + 1);
     if (commitsError !== null) setCommitsNonce((value) => value + 1);
     if (diffError !== null) setDiffNonce((value) => value + 1);
+    if (checksError !== null) setChecksNonce((value) => value + 1);
+    if (actionsError !== null) setActionsNonce((value) => value + 1);
+    if (discussion.error !== null) discussion.reload();
   });
   // Pushed checks reach only a connection that read the PR (ADR-123), and an
   // update sent while the socket was down is gone. A reconnect reads the
@@ -2583,9 +2598,10 @@ function PrDetail({
     }
   };
 
-  /** The forge has other commits than the page shows, so a page of the diff would be theirs. */
+  /** The forge has other commits than the files on screen, so a page of the diff would be theirs. */
   const behind = () => {
-    return isBehind(asIs.current.reads, live());
+    const { header: at, diff: files } = asIs.current.reads;
+    return isBehind(asIs.current.reads, live()) || !at || !files || !sameCode(files, at);
   };
   const loadMoreDiff = async () => {
     if (!diffPage?.has_more || diffLoading || diffReading || behind()) return;
@@ -2721,6 +2737,48 @@ function PrDetail({
       ? { folder: by(startIn.from === null ? getClient() : (readBy.get(startIn.from) ?? null)) }
       : {}),
   };
+  // ---- Every held action comes back (ADR-298, docs/forges.md) ----
+  useLayoutEffect(() => {
+    for (const read of [header.read, offer.read, run.read, discussion.read]) {
+      if (read?.head) heard.current.add(read.head);
+      if (read?.forgeHead) heard.current.add(read.forgeHead);
+    }
+  }, [header.read, offer.read, run.read, discussion.read]);
+  // Checks and review tools are how the page often hears of a push first. What
+  // the account can do names it, too, but then the page already offers to show
+  // it. The header is read once for each such commit, and then knows it.
+  const pushed =
+    fresh && header.read?.round === round ? unknownHead(reads, source, ["checks", "tools"]) : null;
+  useEffect(() => {
+    if (pushed === null || loading || error !== null) return;
+    setDetailNonce((value) => value + 1);
+  }, [pushed, loading, error]);
+  // The header stood by its commit, so the part that names another is late. It
+  // is asked again once; one that still says so holds only what needs it.
+  const lateChecks =
+    otherChecks && pushed === null ? `${run.read?.head} ${header.read?.head}` : null;
+  const checksAsked = useRef<string | null>(null);
+  useEffect(() => {
+    if (lateChecks === null || checksLoading || checksAsked.current === lateChecks) return;
+    checksAsked.current = lateChecks;
+    setChecksNonce((value) => value + 1);
+  }, [lateChecks, checksLoading]);
+  const lateTools =
+    fresh &&
+    pushed === null &&
+    discussion.read !== null &&
+    header.read?.head &&
+    sameCommit(header.read.head, header.read.forgeHead ?? null) &&
+    !sameCommit(discussion.read.head, header.read.head)
+      ? `${discussion.read.head} ${header.read.head}`
+      : null;
+  const toolsAsked = useRef<string | null>(null);
+  const { reading: toolsReading, reload: readTools } = discussion;
+  useEffect(() => {
+    if (lateTools === null || toolsReading || toolsAsked.current === lateTools) return;
+    toolsAsked.current = lateTools;
+    readTools();
+  }, [lateTools, toolsReading, readTools]);
   /** For drawing: the page as it is on screen. */
   const can = (what: PrAct) =>
     mayAct(what, reads, { ...source, front: getClient(), round, doubt: inDoubt });
@@ -3126,7 +3184,8 @@ function PrDetail({
             </ActButton>
           </p>
         ) : null}
-        {forgeMoved && !panel ? (
+        {/* The side column says it, unless it has nothing to say or could not be read. */}
+        {forgeMoved && (!panel || summary?.state === "merged" || actionsError !== null) ? (
           <p className="q-pr-stale" role="status">
             {t("actions.moved")}{" "}
             <button type="button" className="q-link" onClick={retryPage}>

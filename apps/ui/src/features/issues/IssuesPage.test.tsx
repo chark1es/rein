@@ -1276,7 +1276,8 @@ describe("the Issues page", () => {
     render(<IssuesPage />);
     await screen.findByText("#12");
     expect(screen.queryByRole("radio", { name: "Mentioning me" })).toBeNull();
-    await openIssue();
+    fireEvent.click(screen.getByRole("button", { name: /Dark mode flickers/ }));
+    await screen.findByLabelText("Issue title");
     expect(screen.queryByLabelText("Close reason")).toBeNull();
   });
 
@@ -1284,6 +1285,8 @@ describe("the Issues page", () => {
     for (const forge of ["gitlab", "gitea", "azure_devops"] as const) {
       mock.request.mockClear();
       cleanup();
+      // Each is a computer of its own: the rows of the one before would be drawn first.
+      resetIssuesMemory();
       const base =
         forge === "gitlab"
           ? "https://gitlab.com"
@@ -2768,14 +2771,14 @@ describe("a second visit", () => {
   it("draws the last rows, filter and search at once, and says they are read again", async () => {
     render(<IssuesPage />);
     await screen.findByText("#12");
-    fireEvent.click(screen.getByRole("radio", { name: "All" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Closed" }));
     await screen.findByText("#12");
     cleanup();
 
     const go = hold("forge_list_issues");
     render(<IssuesPage />);
     expect(screen.getByText("#12")).toBeTruthy();
-    expect(screen.getByRole("radio", { name: "All" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("radio", { name: "Closed" }).getAttribute("aria-checked")).toBe("true");
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Refreshing…"));
     await waitFor(() => expect(requestsOfType("forge_list_issues").length).toBeGreaterThan(2));
     await go();
