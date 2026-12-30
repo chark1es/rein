@@ -817,10 +817,26 @@ async fn withdrawing_native_input_closes_the_pending_card() {
     };
     let mut events = provider.manager.subscribe();
     let (withdraw, cancelled) = tokio::sync::watch::channel(());
-    let ask = tokio::spawn(async move { card.ask(vec!["PIN?".into()], cancelled).await });
+    let fields = vec![
+        rein_protocol::SecretRequestField {
+            name: "q0".into(),
+            label: "Login?".into(),
+            placeholder: Some("Work, Home".into()),
+            secret: false,
+        },
+        rein_protocol::SecretRequestField {
+            name: "q1".into(),
+            label: "PIN?".into(),
+            placeholder: None,
+            secret: true,
+        },
+    ];
+    let expected = fields.clone();
+    let ask = tokio::spawn(async move { card.ask(fields, cancelled).await });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let id = loop {
             if let Event::SecretRequested { request, .. } = events.recv().await.unwrap().event {
+                assert_eq!(request.fields, expected);
                 break request.request_id;
             }
         };
@@ -841,4 +857,5 @@ async fn withdrawing_native_input_closes_the_pending_card() {
     })
     .await
     .unwrap();
+    provider.manager.shutdown().await;
 }

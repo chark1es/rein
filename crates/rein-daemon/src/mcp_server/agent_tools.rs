@@ -2106,7 +2106,7 @@ pub(crate) struct NativeCard {
 impl rein_harness::PrivateQuestions for NativeCard {
     async fn ask(
         &self,
-        questions: Vec<String>,
+        mut fields: Vec<rein_protocol::SecretRequestField>,
         mut cancelled: tokio::sync::watch::Receiver<()>,
     ) -> Option<Vec<String>> {
         let provider = self.provider.upgrade()?;
@@ -2118,11 +2118,18 @@ impl rein_harness::PrivateQuestions for NativeCard {
         let timeout = std::time::Duration::from_millis(SECRET_TIMEOUT_DEFAULT_MS);
         let mut context = ToolCallContext::new(scope, "codex", timeout);
         context.admission.turn_id = Some(self.turn.clone());
-        let fields: Vec<_> = questions.iter().enumerate().map(|(i, question)| {
-            json!({"name":format!("q{i}"),"label":question.chars().take(120).collect::<String>(),"secret":true})
-        }).collect();
-        // Each field names its own question. The card refuses a longer reason.
-        let reason: String = questions.join("\n").chars().take(1000).collect();
+        // Keep the full question in the reason up to the card's limit.
+        let reason: String = fields
+            .iter()
+            .map(|field| field.label.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .chars()
+            .take(1000)
+            .collect();
+        for field in &mut fields {
+            field.label = field.label.chars().take(120).collect();
+        }
         let args = json!({"label":"Codex","reason":reason,"fields":fields});
         let ask = provider.request_secret(self.thread.clone(), &args, &context);
         tokio::pin!(ask);
@@ -2136,8 +2143,13 @@ impl rein_harness::PrivateQuestions for NativeCard {
             }
         };
         let saved = response.structured_content?;
-        (0..questions.len())
-            .map(|i| saved["files"][format!("q{i}")].as_str().map(str::to_owned))
+        fields
+            .iter()
+            .map(|field| {
+                saved["files"][field.name.as_str()]
+                    .as_str()
+                    .map(str::to_owned)
+            })
             .collect()
     }
 }

@@ -23400,7 +23400,9 @@ turn, because every place rein keeps is a row, and a turn is one row.
   The raw answer names suggestions by opaque ids and is not kept. The saved copy goes through the same
   redaction as the question. Nothing of a permission or a withdrawn question is kept.
   If Codex marks any question in a batch `isSecret`, the whole batch uses the turn’s private
-  card (ADR-151), even with MCP tools off. Codex receives only file paths, one per field.
+  card (ADR-151), even with MCP tools off. The card masks the secret fields and shows
+  ordinary fields as plain text with suggestions as hints. Codex receives only file paths,
+  one per field.
   Only a request naming the active root thread and turn can open this card. Child agents
   must ask separately through their own tools. Withdrawal or the end of the turn closes
   the card. A malformed or unavailable card sends no answers.

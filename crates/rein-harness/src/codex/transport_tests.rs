@@ -492,7 +492,7 @@ async fn repeated_private_request_opens_once_and_resolution_withdraws_it() {
     impl crate::PrivateQuestions for Cards {
         async fn ask(
             &self,
-            _: Vec<String>,
+            _: Vec<rein_protocol::SecretRequestField>,
             mut cancelled: tokio::sync::watch::Receiver<()>,
         ) -> Option<Vec<String>> {
             let _ = cancelled.changed().await;

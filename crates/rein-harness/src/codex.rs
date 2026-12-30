@@ -585,7 +585,7 @@ async fn private_response(
         return declined();
     };
     let mut ids = Vec::new();
-    let mut labels = Vec::new();
+    let mut fields = Vec::new();
     for question in questions {
         let Some(id) = question["id"].as_str().filter(|id| !id.is_empty()) else {
             return declined();
@@ -599,11 +599,35 @@ async fn private_response(
         if ids.contains(&id) {
             return declined();
         }
+        let secret = match question.get("isSecret") {
+            None => false,
+            Some(Value::Bool(secret)) => *secret,
+            _ => return declined(),
+        };
+        let placeholder = question["options"]
+            .as_array()
+            .filter(|_| !secret)
+            .map(|options| {
+                options
+                    .iter()
+                    .filter_map(|option| option["label"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+                    .chars()
+                    .take(120)
+                    .collect::<String>()
+            })
+            .filter(|hint| !hint.is_empty());
+        fields.push(rein_protocol::SecretRequestField {
+            name: format!("q{}", ids.len()),
+            label: label.to_owned(),
+            placeholder,
+            secret,
+        });
         ids.push(id);
-        labels.push(label.to_owned());
     }
     let Some(files) = cards
-        .ask(labels, cancelled)
+        .ask(fields, cancelled)
         .await
         .filter(|f| f.len() == ids.len())
     else {
@@ -3285,16 +3309,21 @@ mod tests {
         impl crate::PrivateQuestions for Cards {
             async fn ask(
                 &self,
-                labels: Vec<String>,
+                fields: Vec<rein_protocol::SecretRequestField>,
                 _: tokio::sync::watch::Receiver<()>,
             ) -> Option<Vec<String>> {
-                assert_eq!(labels, ["Account?", "PIN?"]);
+                assert_eq!(fields[0].label, "Account?");
+                assert!(!fields[0].secret);
+                assert_eq!(fields[0].placeholder.as_deref(), Some("A, B"));
+                assert_eq!(fields[1].label, "PIN?");
+                assert!(fields[1].secret);
+                assert!(fields[1].placeholder.is_none());
                 Some(vec!["file-one".into(), "file-two".into()])
             }
         }
         let (_cancel, cancelled) = tokio::sync::watch::channel(());
         let params = json!({"questions":[
-            {"id":"account","question":"Account?"},
+            {"id":"account","question":"Account?","options":[{"label":"A"},{"label":"B"}]},
             {"id":"pin","question":"PIN?","isSecret":true}
         ]});
         let mut state = SharedState::new();

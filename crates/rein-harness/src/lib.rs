@@ -327,7 +327,7 @@ pub trait PrivateQuestions: std::fmt::Debug + Send + Sync {
     /// Closing the cancellation channel withdraws this request.
     async fn ask(
         &self,
-        questions: Vec<String>,
+        questions: Vec<rein_protocol::SecretRequestField>,
         cancelled: tokio::sync::watch::Receiver<()>,
     ) -> Option<Vec<String>>;
 }
