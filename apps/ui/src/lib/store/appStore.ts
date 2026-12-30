@@ -175,7 +175,13 @@ import {
   removeHeldReply,
   saveHeldReply,
 } from "./heldReplies";
-import { noteKeptComputer, ownerFor, type Proofs, rememberComputer } from "./keptComputers";
+import {
+  KEPT_COMPUTERS_KEY,
+  noteKeptComputer,
+  ownerFor,
+  type Proofs,
+  rememberComputer,
+} from "./keptComputers";
 import { knownNotKept } from "./keptMachines";
 import {
   defaultNewThreadMachine,
@@ -2855,6 +2861,8 @@ const background = new Map<MachineKey, BackgroundMachine>();
 let frontReady: ReadyInfo | null = null;
 /** Whose words a connection has that only its hello can say it of (`ownerOf`). */
 const unprovenOwners = new WeakMap<ReinClient, string>();
+/** What `ownerOf` found for a connection, until it says hello again or another window notes a computer. */
+let ownerBy = new WeakMap<ReinClient, string>();
 /** The computer each connection's last hello came from. */
 const reachedBy = new WeakMap<ReinClient, ComputerIdentity>();
 
@@ -4025,21 +4033,31 @@ export function proofsOf(key: MachineKey): Proofs | null {
  * first. Null while nothing is known.
  */
 function ownerOf(key: MachineKey): string | null {
-  const proofs = proofsOf(key);
-  if (proofs === null) return null;
-  if (proofs.length > 0) return ownerFor(proofs);
   const app = key === (getState().focus ?? frontKey()) ? client : background.get(key)?.client;
-  return (app && unprovenOwners.get(app)) ?? null;
+  const had = app ? ownerBy.get(app) : undefined;
+  if (had !== undefined) return had;
+  const proofs = proofsOf(key);
+  if (proofs === null || (proofs.length === 0 && !app)) return null;
+  const owner = proofs.length > 0 ? ownerFor(proofs) : ((app && unprovenOwners.get(app)) ?? null);
+  if (app && owner !== null) ownerBy.set(app, owner);
+  return owner;
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", ({ key }) => {
+    if (key === null || key === KEPT_COMPUTERS_KEY) ownerBy = new WeakMap();
+  });
 }
 
 /**
  * Notes the computer that just answered. At an address any computer can: its journal
- * tells it apart there, and is no proof anywhere else. Without one its words are
- * this one connection's, under a name nothing else ever gets, and are offered once
- * that is gone.
+ * tells it apart there, and is no proof anywhere else. Without one, each hello can
+ * be another computer's: its words go under a name nothing else ever gets, and are
+ * offered from the next hello on.
  */
 function noteOwner(app: ReinClient, key: MachineKey, info: ReadyInfo): void {
   const proofs = proofsOf(key);
+  ownerBy = new WeakMap();
   if (proofs === null) return;
   const own = info.hosts.find(({ host_id }) => host_id === info.localHostId);
   const hosts = [info.localHostId, ...info.hosts.map(({ host_id }) => host_id)];
@@ -4052,9 +4070,7 @@ function noteOwner(app: ReinClient, key: MachineKey, info: ReadyInfo): void {
     noteKeptComputer(proofs, about);
     return;
   }
-  const named = info.journalId
-    ? `journal:${info.journalId}`
-    : (unprovenOwners.get(app) ?? `once:${newStartId()}`);
+  const named = info.journalId ? `journal:${info.journalId}` : `once:${newStartId()}`;
   unprovenOwners.set(app, named);
   noteKeptComputer(proofs, about, { named });
 }
@@ -4107,14 +4123,14 @@ export function namedComputers(
   });
 }
 
-/** Whether what is known of the computer whose words `owner` names is stored. */
-function rememberOwner(owner: string): boolean {
+/** Notes what is known of the computer whose words `owner` names. */
+function rememberOwner(owner: string): void {
   const known = namedComputers().find((computer) => computer.owner === owner);
   const proofs = known ? proofsOf(known.key) : null;
   // One at an address was noted at its hello, before it had a name.
-  if (!known || !proofs || proofs.length === 0) return true;
+  if (!known || !proofs || proofs.length === 0) return;
   const name = getState().machines[known.key]?.name ?? "";
-  return rememberComputer(proofs, { way: known.key, name, hosts: known.hosts });
+  rememberComputer(proofs, { way: known.key, name, hosts: known.hosts });
 }
 
 setKeptHosts({
@@ -4126,6 +4142,10 @@ setKeptHosts({
     return key === undefined ? null : ownerOf(key);
   },
   ofComputer: (machine) => ownerOf(machine ?? getState().focus ?? frontKey()),
+  ofClient: (app) => {
+    const key = clientKeys.get(app as ReinClient);
+    return key === undefined ? null : ownerOf(key);
+  },
   remember: rememberOwner,
 });
 

@@ -55,32 +55,24 @@ describe("the computers words are kept for (ADR-323)", () => {
     expect(ownerFor(["paired:k", "key:k"])).toBe("paired:k");
   });
 
-  it("become one, words included, once a key proves it", () => {
+  it("do not take over a pairing whose key two entries of the list have", () => {
     noteKeptComputer(["paired:k", "key:k"], studio);
-    // The account had not said its key yet.
-    noteKeptComputer(["machine:m_1"], studio);
-    write("machine:m_1", "from the account");
-    write("paired:k", "at home", "~/other");
-    const owner = noteKeptComputer(["machine:m_1", "key:k"], studio);
-    expect(owner).toBe("machine:m_1");
-    expect(Object.keys(keptComputers())).toEqual([owner]);
-    expect(ownerFor(["paired:k", "key:k"])).toBe(owner);
-    expect([...new Set(keptEntries().map(({ host }) => host))]).toEqual([ownedHost(HOST, owner)]);
-    // A box that is still open under the other name goes on with the same words.
-    expect(drafts.readNewThreadDraft(ownedHost(HOST, "paired:k"), "~/other")).toBe("at home");
-    write("paired:k", "typed there", "~/third");
-    expect(drafts.readNewThreadDraft(ownedHost(HOST, owner), "~/third")).toBe("typed there");
+    write("paired:k", "at home");
+    noteKeptComputer(["machine:m_b", "key:other"], studio);
+    noteKeptComputer(["machine:m_b", "key:k"], studio);
+    // The first one comes later, with the same key. It is neither of the two.
+    expect(noteKeptComputer(["machine:m_a", "key:k"], studio)).toBe("machine:m_a");
+    expect(ownerFor(["paired:k", "key:k"])).toBe("paired:k");
+    expect(read("paired:k")).toBe("at home");
   });
 
-  it("keep both words where each had some for one folder, and offer the others", () => {
+  it("keep apart what was kept for each way in before a key showed that they are one", () => {
     noteKeptComputer(["paired:k", "key:k"], studio);
     noteKeptComputer(["machine:m_1"], studio);
     write("machine:m_1", "from the account");
     write("paired:k", "at home");
-    noteKeptComputer(["machine:m_1", "key:k"], studio);
-    expect(read("machine:m_1")).toBe("from the account");
-    expect(read("paired:k")).toBe("at home");
-    expect(keptComputers()["paired:k"]).toMatchObject({ replaced: true, proofs: [] });
+    expect(noteKeptComputer(["machine:m_1", "key:k"], studio)).toBe("machine:m_1");
+    expect([read("machine:m_1"), read("paired:k")]).toEqual(["from the account", "at home"]);
   });
 
   it("stay the entry's when the account says that it has a new key", () => {
@@ -105,8 +97,8 @@ describe("the computers words are kept for (ADR-323)", () => {
     expect(keptComputers()["journal:a"]?.replaced).toBe(true);
   });
 
-  it("are noted before words go to them, or none do", () => {
-    expect(rememberComputer(["machine:m_1"], studio)).toBe(true);
+  it("are noted before words go to them", () => {
+    rememberComputer(["machine:m_1"], studio);
     expect(keptComputers()["machine:m_1"]).toMatchObject({ hosts: [HOST] });
   });
 

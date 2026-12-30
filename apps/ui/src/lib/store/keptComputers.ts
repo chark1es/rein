@@ -9,10 +9,10 @@
  * itself is or made (`own`, `ssh:<id>`, `wsl:<distro>`), and the daemon key each
  * connection is checked against (`key:<key>`). Those are its {@link Proofs}.
  */
-import { joinOwner, keptEntries, rereadOldEntries, splitHost } from "../keptHost";
+import { keptEntries, splitHost } from "../keptHost";
 import { LOCAL_MACHINE } from "./machines";
 
-const KEY = "rein.kept.computers";
+export const KEPT_COMPUTERS_KEY = "rein.kept.computers";
 /** The project new threads were last started in, with its host. */
 const HOME_KEY = "rein.newThread.homeTarget";
 /** One without any words is forgotten when it was not heard from for this long. */
@@ -31,10 +31,7 @@ export type KeptComputer = {
   /** The host names it reported. */
   hosts: string[];
   at: number;
-  /**
-   * Another owner took its place: at this device's own way in, or with words where
-   * this one's would have gone.
-   */
+  /** Another one took its place at this device's own way in. */
   replaced?: true;
 };
 type Computers = Record<string, KeptComputer>;
@@ -48,7 +45,7 @@ let known: { raw: string | null; computers: Computers } = { raw: null, computers
 /** Read each time: another window may have written it. Parsed once for each text. */
 function read(): Computers {
   try {
-    const raw = window.localStorage.getItem(KEY);
+    const raw = window.localStorage.getItem(KEPT_COMPUTERS_KEY);
     if (raw === known.raw) return known.computers;
     const parsed = JSON.parse(raw ?? "null") as Computers | null;
     const computers = Object.fromEntries(
@@ -68,13 +65,11 @@ function read(): Computers {
   }
 }
 
-function write(next: Computers): boolean {
+function write(next: Computers): void {
   try {
-    window.localStorage.setItem(KEY, JSON.stringify(next));
-    return true;
+    window.localStorage.setItem(KEPT_COMPUTERS_KEY, JSON.stringify(next));
   } catch {
     // Noted at the next hello. Until then only a refusal of it is not matched.
-    return false;
   }
 }
 
@@ -95,26 +90,22 @@ export function areOneComputer(one: Proofs, other: Proofs): boolean {
   return one.some((proof) => other.includes(proof));
 }
 
-/** The records of the computer that `proofs` are of, the way's own first. */
-function recordsOf(all: Computers, proofs: Proofs): string[] {
-  const own = Object.keys(all).filter((owner) => all[owner]?.proofs.includes(proofs[0] ?? ""));
-  const those = Object.keys(all).filter((owner) =>
-    areOneComputer(all[owner]?.proofs ?? [], proofs),
-  );
-  const entries = new Set([
-    ...those.map((owner) => entryOf(all[owner]?.proofs ?? [])),
-    entryOf(proofs),
-  ]);
-  entries.delete(undefined);
-  // One key and two entries of the list: it does not say which of the two this is.
-  if (entries.size > 1) return own;
-  return [...own, ...those.filter((owner) => !own.includes(owner))];
-}
-
+/**
+ * The owner of a computer's words. The way that it is reached by has one of its own
+ * once it was used. A new way in to a computer that is known shares that one's, by
+ * the daemon key, where only one record has that: two entries of the account's list,
+ * or an entry and a pairing noted apart, do not say which of them it is.
+ */
 function ownerIn(all: Computers, proofs: Proofs): string {
-  const [owner] = recordsOf(all, proofs);
-  if (owner !== undefined) return owner;
   const [first = ""] = proofs;
+  const owners = Object.entries(all);
+  const own = owners.find(([, record]) => record.proofs.includes(first));
+  if (own) return own[0];
+  const sharing = owners.filter(([, record]) =>
+    record.proofs.some((proof) => proofs.includes(proof)),
+  );
+  const [only] = sharing;
+  if (only && sharing.length === 1 && areOneComputer(only[1].proofs, proofs)) return only[0];
   // A pairing that turned out to be of another daemon than the entry it was with.
   for (let count = 1, name = first; ; count += 1, name = `${first}~${count}`) {
     if (!all[name]) return name;
@@ -153,22 +144,18 @@ function noted(
   };
 }
 
-/** Notes a computer before words are moved to it. False when storage has no room for that. */
-export function rememberComputer(proofs: Proofs, about: About, now = Date.now()): boolean {
+/** Notes a computer before anything is kept under its name. */
+export function rememberComputer(proofs: Proofs, about: About, now = Date.now()): void {
   const all = read();
   const owner = ownerIn(all, proofs);
   const before = all[owner];
-  if (before && proofs.every((proof) => before.proofs.includes(proof))) return true;
-  return write({ ...all, [owner]: noted(before, proofs, about, now) });
+  if (before && proofs.every((proof) => before.proofs.includes(proof))) return;
+  write({ ...all, [owner]: noted(before, proofs, about, now) });
 }
 
 /**
- * A computer answered. Returns the owner of its words. Records that prove to be of
- * the same computer become one, and their words go along; one whose words found
- * others in their place stays, and is offered.
- *
- * `named` is for one that nothing proves, at an address: its journal, or a name for
- * that one connection. It never joins another.
+ * A computer answered. Returns the owner of its words. `named` is for one that
+ * nothing proves, at an address: its journal, or a name for that one connection.
  */
 export function noteKeptComputer(
   proofs: Proofs,
@@ -178,31 +165,14 @@ export function noteKeptComputer(
   const all = read();
   const owner = named ?? ownerIn(all, proofs);
   const next: Computers = { ...all };
-  let own = noted(all[owner], proofs, about, now);
-  // Its words may be under a name that has no record: storage had no room for one.
-  const kept = new Set(keptEntries().map(({ host }) => splitHost(host).owner));
-  const others = [...recordsOf(all, proofs), ...own.proofs.filter((proof) => kept.has(proof))];
-  for (const other of named === undefined ? new Set(others) : []) {
-    const record = all[other];
-    if (other === owner || (record && !areOneComputer(record.proofs, proofs))) continue;
-    const answer = joinOwner(other, owner);
-    if (!record || answer === "refused") continue;
-    own = {
-      ...own,
-      proofs: [...new Set([...own.proofs, ...record.proofs])],
-      hosts: [...new Set([...own.hosts, ...record.hosts])],
-    };
-    if (answer === "kept") next[other] = { ...record, proofs: [], replaced: true };
-    else delete next[other];
-  }
-  for (const [other, record] of Object.entries(next)) {
+  for (const [other, record] of Object.entries(all)) {
     // This device's own way in leads elsewhere now. A pairing that was there is
     // offered as one that was replaced.
     const isPaired = record.proofs.some((proof) => proof.startsWith("paired:"));
     const gaveWay = about.way === LOCAL_MACHINE && record.way === LOCAL_MACHINE && !isPaired;
     if (other !== owner && gaveWay) next[other] = { ...record, replaced: true };
   }
-  next[owner] = own;
+  next[owner] = noted(all[owner], proofs, about, now);
   write(next);
   return owner;
 }
@@ -265,7 +235,6 @@ export function sweepKeptComputers(now = Date.now()): void {
     return;
   }
   if (JSON.stringify(next) !== JSON.stringify(all)) write(next);
-  rereadOldEntries();
 }
 
 /** Sweeps at the app's start and every hour from then on, whether or not a computer answers. */

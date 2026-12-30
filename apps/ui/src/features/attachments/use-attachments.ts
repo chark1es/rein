@@ -9,6 +9,7 @@ import {
   onThreadDraftMoved,
 } from "@/lib/drafts";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { mayGoTo } from "@/lib/keptHost";
 import { holdBusy } from "@/lib/platform/otaSafeApply";
 import { onSpareBytesForgotten } from "@/lib/spareBytes";
 import { clientMachineKey, getClient, machineRef } from "@/lib/store/appStore";
@@ -22,12 +23,14 @@ import {
   base64ToBytes,
   bytesToBase64,
   createAttachmentStore,
+  isNewThreadTrayKey,
   isPersistentTrayKey,
   MAX_STORED_FILE_BYTES,
   provideLiveTrays,
   readBrowserStorage,
   type StoredAttachment,
   threadTrayKey,
+  trayHost,
 } from "./persistence";
 import { pickWithDesktop } from "./picker";
 import {
@@ -369,6 +372,20 @@ export function whenAttachmentKept(itemKey: string): Promise<void> {
   });
 }
 
+/**
+ * Whether a tray's files may go to the computer `client` is with. Asked right where
+ * one leaves: which computer is in front can change before the box on screen does,
+ * and two computers can share a name (ADR-323).
+ */
+function mayUpload(trayKey: string | null, client: ReinClient): boolean {
+  const host = trayKey === null ? null : trayHost(trayKey);
+  if (trayKey === null || host === null) return true;
+  // A daemon that says nothing of itself gets a new name with each hello. A thread
+  // that is still listed is its own all the same.
+  if (host.includes("@@once:") && !isNewThreadTrayKey(trayKey)) return true;
+  return mayGoTo(host, client);
+}
+
 function trayOf(task: DraftTask): string | null {
   for (const [key, tasks] of draftsByThread) if (tasks.includes(task)) return key;
   return null;
@@ -583,6 +600,8 @@ function uploaderFor(
  */
 function startWaiting(task: DraftTask, client: ReinClient = getClient()): void {
   const given = task.waitsOn;
+  // It goes on waiting: this computer is not the one its draft is for.
+  if (given && !mayUpload(trayOf(task), client)) return;
   if (given) {
     delete task.waitsOn;
     if (client !== given) {
@@ -669,7 +688,7 @@ function needsCheck(task: DraftTask, now: number): boolean {
  */
 function check(task: DraftTask, client: ReinClient): Promise<void> {
   const id = committedId(task);
-  if (id === null) return Promise.resolve();
+  if (id === null || !mayUpload(trayOf(task), client)) return Promise.resolve();
   if (task.checking) return task.checking;
   const name = task.restored?.name ?? task.file.name;
   task.checking = blobExists(client, id)
@@ -783,6 +802,8 @@ export async function prepareSubmission(
   // The tray's own computer: another may be in front once the uploads end.
   client: ReinClient = getClient(),
 ): Promise<AttachmentSubmission | null> {
+  // Nor is a file named to a computer that its draft is not for.
+  if (!mayUpload(trayKey, client)) return null;
   const ready = (task: DraftTask) => !task.invalid && committedId(task) !== null;
   const gone = (task: DraftTask) =>
     !task.invalid && !ready(task) && task.uploader.getSnapshot().phase === "cancelled";
@@ -849,7 +870,7 @@ export function replaceAttachmentFile(
     const next = uploadTask(file, undefined, itemKey, client);
     if (annotation) next.annotation = annotation;
     // Drawn on while it waits for its computer: it goes on waiting.
-    if (previous.waitsOn) next.waitsOn = client;
+    if (previous.waitsOn || !mayUpload(trayKey, client)) next.waitsOn = client;
     const replaced = [...tasks];
     replaced[index] = next;
     draftsByThread.set(trayKey, replaced);
@@ -1208,7 +1229,7 @@ export function useAttachmentDrafts(
     (files: Iterable<File>): number => {
       const client = getClient();
       // As it is now, not when a picker that answers late was opened.
-      const { enabled } = arrival.current;
+      const enabled = arrival.current.enabled && mayUpload(threadId, client);
       const held = (draftsByThread.get(threadId) ?? NO_TASKS).length;
       const accepted = takeIn([...files], held).map((file) => {
         const task = uploadTask(file, undefined, undefined, client);

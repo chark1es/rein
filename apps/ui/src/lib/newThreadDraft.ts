@@ -63,6 +63,8 @@ export type NewThreadDraftOptions = {
   workspace?: string | undefined;
   /** Which computer a host is on now, asked for whenever one is bound. */
   slotHost?: ((host: HostId) => string) | undefined;
+  /** Puts an older build's draft into a slot that opens and is empty; whether it did. */
+  takeOld?: ((slotHost: string, workspace: string) => boolean) | undefined;
 };
 
 export class NewThreadDraftSession {
@@ -70,6 +72,7 @@ export class NewThreadDraftSession {
   private host: HostId | "" = "";
   private slotHost = "";
   private readonly slotHostFor: (host: HostId) => string;
+  private readonly takeOld: (slotHost: string, workspace: string) => boolean;
   /** The slot whose draft is on screen. */
   private workspace: string;
   private text = "";
@@ -83,6 +86,7 @@ export class NewThreadDraftSession {
   constructor(store: DraftStore, options: NewThreadDraftOptions = {}) {
     this.store = store;
     this.slotHostFor = options.slotHost ?? ((host) => host);
+    this.takeOld = options.takeOld ?? (() => false);
     const workspace = options.workspace ?? DEFAULT_NEW_THREAD_WORKSPACE;
     this.workspace = normalizeWorkspace(workspace) || DEFAULT_NEW_THREAD_WORKSPACE;
     this.workspaceChosen =
@@ -154,11 +158,13 @@ export class NewThreadDraftSession {
     this.workspaceChosen = true;
     if (next === this.workspace) {
       if (this.host) this.store.writeLastWorkspace(this.slotHost, next);
+      // Opened again: which computer it is may be certain by now.
+      this.openSlot();
       return this.snapshot();
     }
     this.workspace = next;
     if (this.host) this.store.writeLastWorkspace(this.slotHost, next);
-    this.loadSlot();
+    this.openSlot(true);
     return this.snapshot();
   }
 
@@ -170,10 +176,9 @@ export class NewThreadDraftSession {
    */
   showWorkspace(workspace: string): NewThreadDraftSnapshot {
     const next = normalizeWorkspace(workspace) || DEFAULT_NEW_THREAD_WORKSPACE;
-    if (next !== this.workspace) {
-      this.workspace = next;
-      this.loadSlot();
-    }
+    const isOther = next !== this.workspace;
+    this.workspace = next;
+    this.openSlot(isOther);
     return this.snapshot();
   }
 
@@ -240,11 +245,17 @@ export class NewThreadDraftSession {
       const last = this.store.readLastWorkspace(this.slotHost);
       if (last.length > 0) this.workspace = normalizeWorkspace(last);
     }
-    this.loadSlot();
+    this.openSlot(true);
     // Only a folder the user committed or started in is remembered. Merely
     // showing the default (or an automatic first-project choice) must not
     // become the folder the next open starts in.
     return this.snapshot();
+  }
+
+  /** The box opens on the slot, on `another` one or the same again. */
+  private openSlot(another = false): void {
+    const isTaken = this.host !== "" && this.takeOld(this.slotHost, this.workspace);
+    if (another || isTaken) this.loadSlot();
   }
 
   private loadSlot(): void {

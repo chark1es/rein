@@ -11,7 +11,6 @@ const world = vi.hoisted(() => ({
     lastSyncAt: number | null;
   },
   mark: null as string | null,
-  loading: false,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -19,10 +18,6 @@ vi.mock("@/lib/store/appStore", () => ({
   reachableOwners: () => world.reachable,
   proofsOf: (key: string) => [key],
   onConnectionReady: () => () => undefined,
-  store: {
-    getState: () => ({ loadingThreads: world.loading, threads: {}, elsewhere: {} }),
-    subscribe: () => () => undefined,
-  },
 }));
 vi.mock("@/features/remote/remoteStore", () => ({
   getRemoteState: () => world.remote,
@@ -62,19 +57,20 @@ beforeEach(() => {
   world.reachable = ["machine:a"];
   world.remote = { phase: "signed_out", machines: [], linkedMachines: [], lastSyncAt: null };
   world.mark = null;
-  world.loading = false;
 });
 
 describe("words an older build kept under a host's name (ADR-323)", () => {
-  it("move to the only computer that has it", async () => {
-    expect(await look()).toEqual([]);
-    expect(localStorage.getItem(SLOT)).toBeNull();
-    expect(Object.keys(localStorage)).toEqual([
-      SLOT.replace(HOST, encodeURIComponent(`${HOST}@@machine:a`)),
-    ]);
+  it("are offered where they are, and are certainly the only computer's that has it", async () => {
+    expect(await look()).toEqual(["studio"]);
+    const { hasOldSlot, oldHostOf } = await import("./keptHost");
+    expect(oldHostOf(`${HOST}@@machine:a`)).toBe(HOST);
+    expect(hasOldSlot(`${HOST}@@machine:a`, "~/code")).toBe(true);
+    expect(oldHostOf(`${HOST}@@machine:b`)).toBeNull();
+    // Nothing moves by itself.
+    expect(Object.keys(localStorage)).toEqual([SLOT]);
   });
 
-  it("are offered, and stay, where two have it, one of them only listed", async () => {
+  it("are nobody's for certain where two have it, one of them only listed", async () => {
     world.remote = {
       phase: "signed_in",
       machines: [listed("a"), listed("b")],
@@ -82,23 +78,15 @@ describe("words an older build kept under a host's name (ADR-323)", () => {
       lastSyncAt: 1,
     };
     expect(await look()).toEqual(["studio"]);
-    expect(localStorage.getItem(SLOT)).not.toBeNull();
+    const { oldHostOf } = await import("./keptHost");
+    expect(oldHostOf(`${HOST}@@machine:a`)).toBeNull();
   });
 
-  it("wait for the account's list, and for the only computer's first answer", async () => {
+  it("wait for the account's list", async () => {
     world.remote = { ...world.remote, phase: "signed_in" };
     expect(await look()).toEqual([]);
-    expect(localStorage.getItem(SLOT)).not.toBeNull();
-    world.remote = {
-      phase: "signed_in",
-      machines: [listed("a")],
-      linkedMachines: [],
-      lastSyncAt: 1,
-    };
-    world.computers = [];
-    world.reachable = [];
-    expect(await look()).toEqual([]);
-    expect(localStorage.getItem(SLOT)).not.toBeNull();
+    const { oldHostOf } = await import("./keptHost");
+    expect(oldHostOf(`${HOST}@@machine:a`)).toBeNull();
   });
 
   it("are offered where nobody has the name, unless somebody signed out here since", async () => {
@@ -108,13 +96,5 @@ describe("words an older build kept under a host's name (ADR-323)", () => {
     expect(await look()).toEqual([]);
     // They were never thrown away.
     expect(localStorage.getItem(SLOT)).not.toBeNull();
-  });
-
-  it("are not offered while the threads that may claim them are being listed", async () => {
-    world.computers = [computer("a"), computer("b")];
-    world.loading = true;
-    expect(await look()).toEqual([]);
-    world.loading = false;
-    expect(await look()).toEqual(["studio"]);
   });
 });

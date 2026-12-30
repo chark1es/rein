@@ -61,6 +61,7 @@ import {
   slotStashKey,
   subscribeSlots,
   takeDraft,
+  takeOldDraft,
   takeSent,
 } from "@/features/drafts/slot";
 import { acpEffortChoices, acpModeChoices, acpModelChoices } from "@/features/harnesses/acpChoices";
@@ -503,15 +504,24 @@ export function NewThreadView() {
   const workspaceHintId = useId();
   const workspaceWhereId = useId();
 
+  /** Drafts of an older build that the box took over as it opened; one can have a saved start. */
+  const [takenOver, setTakenOver] = useState(0);
+  const takeOld = useCallback((slotHost: string, folder: string) => {
+    const isTaken = takeOldDraft(newThreadSlot(slotHost, folder));
+    if (isTaken) setTakenOver((count) => count + 1);
+    return isTaken;
+  }, []);
+
   const presetWorkspace = chat ? CHAT_DRAFT_SLOT : (preset?.workspace ?? undefined);
 
   const draftSession = useCallback((): NewThreadDraftSession => {
     sessionRef.current ??= new NewThreadDraftSession(drafts, {
       workspace: presetWorkspace,
       slotHost: newThreadHost,
+      takeOld,
     });
     return sessionRef.current;
-  }, [presetWorkspace]);
+  }, [presetWorkspace, takeOld]);
 
   /** The slot this box has opened; its files and chips are loaded with it, once. */
   const openedSlot = useRef("");
@@ -534,15 +544,12 @@ export function NewThreadView() {
   );
 
   const { history, keepDraft } = box;
-  /** Drafts that came to the slot on screen from an older build's name for it. */
-  const [arrivals, setArrivals] = useState(0);
   /** Whether this view shows `slot` now; one that is gone shows none. */
   const mounted = useRef(false);
   const onScreen = useCallback((slot: DraftSlot) => {
     const shown = mounted.current ? sessionRef.current?.snapshot() : undefined;
     return (
-      shown !== undefined &&
-      slotStashKey(newThreadSlot(slotHostOf(shown), shown.workspace)) === slotStashKey(slot)
+      shown !== undefined && slotHostOf(shown) === slot.host && shown.workspace === slot.target
     );
   }, []);
   // Whatever puts a draft into the slot on screen or takes it out (a refused
@@ -552,18 +559,9 @@ export function NewThreadView() {
     mounted.current = true;
     const unsubscribe = subscribeSlots((slot, change) => {
       if (!onScreen(slot)) return;
-      const before = draftSession().snapshot();
       const draft = draftSession().reloadSlot();
-      if (change === "arrive") {
-        // Its files and chips came with it, by the stores that show them. A box that
-        // went along has its words already: nothing is put in it again.
-        setArrivals((count) => count + 1);
-        const same = JSON.stringify({ ...draft, slotHost: "" });
-        if (same === JSON.stringify({ ...before, slotHost: "" })) return;
-      }
-      const isRecalled = history.current.index >= 0;
-      if (!isRecalled || (change !== "take" && change !== "arrive")) return showDraft(draft);
-      // A prompt recalled over a draft that was sent, put aside or came in stays.
+      if (change !== "take" || history.current.index < 0) return showDraft(draft);
+      // A prompt recalled over a draft that was sent or put aside stays.
       keepDraft(draft.text);
       setPickedMode(draft.pickedMode);
       setPull(draft.pull);
@@ -610,6 +608,7 @@ export function NewThreadView() {
       sessionRef.current = new NewThreadDraftSession(drafts, {
         workspace: presetWorkspace,
         slotHost: newThreadHost,
+        takeOld,
       });
     }
     // A new thread can only run on this daemon's host for now; prefer it even
@@ -654,6 +653,7 @@ export function NewThreadView() {
     showDraft,
     hostEligible,
     showText,
+    takeOld,
   ]);
 
   // A project's own "New thread" (or the chooser) names the host and folder.
@@ -1041,7 +1041,9 @@ export function NewThreadView() {
   // daemon or project never travel to another.
   // Switching computers can render the previous draft until the host effect
   // rebinds it. Never resume that tray against the newly focused client.
-  const canAttach = open && !offline && hostEligible(boundHost);
+  // Another one can go by the same host name, so the slot's owner counts, too.
+  const isOwnSlot = newThreadHost(boundHost) === slotHost;
+  const canAttach = open && !offline && hostEligible(boundHost) && isOwnSlot;
   const attachments = useAttachmentDrafts(newThreadTrayKey(slotHost, workspace), {
     enabled: canAttach,
     disabledReason: offline ? t("newThread.reconnectToAttach") : t("newThread.pickHostFirst"),
@@ -1353,7 +1355,7 @@ export function NewThreadView() {
   // window is still running is joined, so Start stays busy. Any other (sent
   // before a reload, or from another tab) is only shown: Start sends it
   // again, never the open itself.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `arrivals` says that one came to the slot.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `takenOver` says that one came to the slot.
   useEffect(() => {
     if (!open || !slotHost) return;
     const pending = readPendingDraftStart(slotHost, workspace);
@@ -1363,7 +1365,7 @@ export function NewThreadView() {
       return;
     }
     setSavedStart(pending);
-  }, [open, slotHost, workspace, resendSaved, arrivals]);
+  }, [open, slotHost, workspace, resendSaved, takenOver]);
 
   const submit = async (options: { fromOrigin?: boolean; background?: boolean } = {}) => {
     if (starting) return;

@@ -2269,7 +2269,14 @@ describe("whose a person's words are (ADR-323)", () => {
     };
     const one = await first();
     expect(one).toMatch(/^host_a@@once:/);
+    // Each hello can be another computer's: the address answers, and says no more.
+    const { newThreadHost } = await import("@/lib/keptHost");
+    connect(ready({ journalId: null, daemonMachineId: null, reconnected: true }));
+    await flush();
+    const two = newThreadHost("host_a");
+    expect(two).toMatch(/^host_a@@once:/);
+    expect(two).not.toBe(one);
     vi.resetModules();
-    expect(await first()).not.toBe(one);
+    expect(await first()).not.toBe(two);
   });
 });

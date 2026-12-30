@@ -2,7 +2,7 @@
 /**
  * The first start after an update that keeps unsent words by their computer
  * (ADR-323), with the real stores over a real storage: what an older build left, a
- * box that is open, typing while it moves, a storage that refuses, and a restart.
+ * box that opens too early, typing in it, a storage that refuses, and a restart.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fakeIndexedDb } from "@/test/indexedDb";
@@ -48,7 +48,7 @@ const fake = vi.hoisted(() => {
 vi.mock("@/lib/client/config", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/client/config")>()),
   createClientFromEnv: fake.makeClient,
-  readBootConfig: () => ({
+  readBootConfig: vi.fn(() => ({
     remote: false,
     secure: true,
     localSecure: true,
@@ -56,7 +56,7 @@ vi.mock("@/lib/client/config", async (importOriginal) => ({
     pairing: null,
     connectUrl: null,
     wslPrimary: null,
-  }),
+  })),
 }));
 vi.mock("@/lib/client/secure", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/client/secure")>()),
@@ -141,6 +141,7 @@ async function openApp() {
       const session = new NewThreadDraftSession(drafts, {
         workspace: FOLDER,
         slotHost: kept.newThreadHost,
+        takeOld: (host, folder) => slots.takeOldDraft(slots.newThreadSlot(host, folder)),
       });
       const { slotHost = HOST } = session.adoptHost(HOST);
       const slot = slots.newThreadSlot(slotHost, FOLDER);
@@ -153,8 +154,7 @@ type App = Awaited<ReturnType<typeof openApp>>;
 
 /** The storage keys of what is kept by host, and under which host. */
 const hosts = (app: App) => [...new Set(app.kept.keptEntries().map(({ host }) => host))].sort();
-const moves = () => Object.keys(localStorage).filter((key) => key.startsWith("rein.kept.move."));
-/** Longer than a look for old words waits, and than a draft waits to be written. */
+/** Longer than a draft waits to be written. */
 const settled = () => new Promise((resolve) => setTimeout(resolve, 450));
 
 /** What an older build left: words, a file and a chip for one task. */
@@ -194,124 +194,125 @@ afterEach(() => {
 });
 
 describe("the first start after the update (ADR-323)", () => {
-  it("brings an old draft into the open box, with its files and chips, and keeps it", async () => {
+  it("brings an old draft into the box that opens, with its files and chips, and keeps it", async () => {
     const app = await openApp();
     app.connect("jrn_a");
     app.start();
-    // The account's list is not there yet: the box is empty, and is this computer's.
+    app.list();
     const box = app.openBox();
     expect(box.slotHost).toBe(OWN);
-    expect(box.holds()).toMatchObject({ text: "", attachments: [], references: [] });
-    const told: string[] = [];
-    app.slots.subscribeSlots(({ host }, change) => told.push(`${change} ${host}`));
-    app.list();
-    await settled();
-    expect(told).toEqual([`arrive ${OWN}`]);
-    expect(box.session.reloadSlot().text).toBe("old words");
+    expect(box.session.snapshot().text).toBe("old words");
     expect(box.holds()).toMatchObject(oldDraft);
     expect(hosts(app)).toEqual([OWN]);
-    expect(moves()).toEqual([]);
 
     const later = await openApp();
     later.connect("jrn_a");
     expect(later.openBox().holds()).toMatchObject(oldDraft);
   });
 
-  it("keeps both what is typed as it moves and the old draft, which is offered", async () => {
+  it("leaves a box alone that opened before the list, until it is opened again", async () => {
     const app = await openApp();
     app.connect("jrn_a");
     app.start();
     const box = app.openBox();
-    // Not stored for another 300 ms; the move comes after 250.
-    box.session.setText("typed just now");
     app.list();
     await settled();
-    expect(box.holds().text).toBe("typed just now");
-    expect(hosts(app)).toEqual([HOST, OWN]);
+    expect(box.holds()).toMatchObject({ text: "", attachments: [], references: [] });
+    // It has a name in the list of what was not sent.
     expect(app.unsure()).toEqual([HOST]);
-    expect(
-      app.slots.readSlot(app.slots.newThreadSlot(app.kept.storedHost(HOST), FOLDER)).draft,
-    ).toMatchObject(oldDraft);
-
-    const later = await openApp();
-    later.connect("jrn_a");
-    expect(later.openBox().holds().text).toBe("typed just now");
-    later.list();
-    await settled();
-    expect(later.unsure()).toEqual([HOST]);
+    expect(box.session.commitWorkspace(FOLDER).text).toBe("old words");
+    expect(box.holds()).toMatchObject(oldDraft);
+    expect(app.unsure()).toEqual([]);
   });
 
-  it("only goes forward once the first old entry is gone", async () => {
+  it("keeps both what was typed there and the old draft, which stays offered", async () => {
     const app = await openApp();
     app.connect("jrn_a");
     app.start();
     const box = app.openBox();
-    // The words go; the file and the chip beside them cannot be removed.
-    refuses = (method, key) =>
-      method === "removeItem" && key.includes(HOST) && !key.startsWith("rein.draft.");
+    box.session.setText("typed just now");
     app.list();
+    // Not stored yet.
+    expect(box.session.commitWorkspace(FOLDER).text).toBe("typed just now");
     await settled();
-    expect(box.holds()).toMatchObject(oldDraft);
-    // Sent, so nothing of it is waiting any more, whatever is left of the old copies.
-    refuses = () => false;
-    const sent = app.slots.takeSent(box.slot, app.slots.readSlot(box.slot));
-    sent.receipt.safe();
-    expect(box.holds()).toMatchObject({ text: "", attachments: [], references: [] });
-    expect(app.unsure()).toEqual([]);
+    expect(hosts(app)).toEqual([HOST, OWN]);
+    expect(app.unsure()).toEqual([HOST]);
 
     const later = await openApp();
     later.connect("jrn_a");
     later.start();
     later.list();
-    await settled();
-    expect(later.openBox().holds()).toMatchObject({ text: "", attachments: [], references: [] });
-    expect(hosts(later)).toEqual([]);
-    expect(moves()).toEqual([]);
+    const again = later.openBox();
+    expect(again.holds()).toMatchObject({
+      text: "typed just now",
+      attachments: [],
+      references: [],
+    });
+    // Sent. The old one comes to the next empty box, whole.
+    later.slots.takeSent(again.slot, later.slots.readSlot(again.slot)).receipt.safe();
+    expect(later.openBox().holds()).toMatchObject(oldDraft);
   });
 
-  it("goes on with an open box when storage only has room for the move later", async () => {
+  it("takes over a file for an empty box, and none for one that has words", async () => {
+    const app = await openApp();
+    app.connect("jrn_a");
+    app.start();
+    const old = app.slots.newThreadSlot(HOST, FOLDER);
+    app.drafts.slots.clearIfRevision(old, app.drafts.slots.read(old).revision);
+    const box = app.openBox();
+    box.session.setText("typed just now");
+    app.list();
+    box.session.commitWorkspace(FOLDER);
+    expect(box.holds()).toMatchObject({ text: "typed just now", attachments: [] });
+  });
+
+  it("does it again when the app died between the copies and the removal", async () => {
+    refuses = (method, key) => method === "removeItem" && key.includes(HOST);
     const app = await openApp();
     app.connect("jrn_a");
     app.start();
     app.list();
-    refuses = (method, key) => method === "setItem" && key.startsWith("rein.kept.move.");
-    const box = app.openBox();
-    // Shown where it is.
-    expect(box.slotHost).toBe(HOST);
-    expect(box.holds()).toMatchObject(oldDraft);
+    expect(app.openBox().holds()).toMatchObject(oldDraft);
+    expect(hosts(app)).toEqual([HOST, OWN]);
     refuses = () => false;
-    app.list(2);
-    await settled();
-    expect(hosts(app)).toEqual([OWN]);
-    // The box does not know, and neither writes nor leaves a second copy.
-    box.session.setText("old words, and more");
-    app.drafts.flush();
-    expect(hosts(app)).toEqual([OWN]);
-    expect(box.holds()).toMatchObject({ ...oldDraft, text: "old words, and more" });
-    app.slots.takeSent(box.slot, app.slots.readSlot(box.slot)).receipt.safe();
-    expect(hosts(app)).toEqual([]);
 
     const later = await openApp();
     later.connect("jrn_a");
+    later.start();
     later.list();
+    const box = later.openBox();
+    expect(box.holds()).toMatchObject(oldDraft);
+    expect(hosts(later)).toEqual([OWN]);
+    later.slots.takeSent(box.slot, later.slots.readSlot(box.slot)).receipt.safe();
     expect(later.openBox().holds().text).toBe("");
   });
 
-  it("finds words again that moved before the computer answered with another journal", async () => {
+  it("leaves all of it where it is, and offered, while storage has no room", async () => {
+    const app = await openApp();
+    app.connect("jrn_a");
+    app.start();
+    app.list();
+    refuses = (method, key) => method === "setItem" && key.startsWith("rein.composer-refs.");
+    expect(app.openBox().holds()).toMatchObject({ text: "", attachments: [], references: [] });
+    expect(hosts(app)).toEqual([HOST]);
+    expect(app.unsure()).toEqual([HOST]);
+    refuses = () => false;
+    expect(app.openBox().holds()).toMatchObject(oldDraft);
+  });
+
+  it("finds words again that were kept before the computer answered with another journal", async () => {
     const app = await openApp();
     app.showSaved();
     app.start();
     app.list();
-    await settled();
     // Nothing answered yet. The pinned key says whose they are, and that is noted.
-    expect(hosts(app)).toEqual([OWN]);
+    expect(app.openBox().holds()).toMatchObject(oldDraft);
     expect(Object.values(app.keptComputers())).toMatchObject([
       { proofs: ["paired:key_a", "key:key_a"] },
     ]);
 
     const later = await openApp();
     later.connect("jrn_new");
-    later.list();
     expect(later.openBox().holds()).toMatchObject(oldDraft);
     expect(Object.keys(later.keptComputers())).toEqual(["paired:key_a"]);
   });
@@ -321,7 +322,6 @@ describe("the first start after the update (ADR-323)", () => {
     app.connect("jrn_a");
     app.start();
     app.list();
-    await settled();
     const box = app.openBox();
     box.session.commitWorkspace(FOLDER);
     app.slots.takeSent(box.slot, app.slots.readSlot(box.slot)).receipt.safe();
@@ -329,5 +329,23 @@ describe("the first start after the update (ADR-323)", () => {
     app.sweepKeptComputers(Date.now() + month);
     expect(app.keptComputers()).toEqual({});
     expect(JSON.stringify({ ...localStorage })).not.toContain("key_a");
+  });
+
+  it("costs nothing for each letter typed", async () => {
+    const app = await openApp();
+    app.connect("jrn_a");
+    const box = app.openBox();
+    app.drafts.writeThreadDraft(HOST, "t_1", "a");
+    const config = vi.mocked((await import("@/lib/client/config")).readBootConfig);
+    config.mockClear();
+    const reads = vi.spyOn(Storage.prototype, "getItem");
+    for (let count = 0; count < 20; count += 1) {
+      box.session.setText("x".repeat(count + 1));
+      // What the view asks as it renders.
+      app.kept.newThreadHost(HOST);
+      app.drafts.writeThreadDraft(HOST, "t_1", "y".repeat(count + 1));
+    }
+    expect(config).not.toHaveBeenCalled();
+    expect(reads.mock.calls.filter(([key]) => key === "rein.kept.computers")).toEqual([]);
   });
 });

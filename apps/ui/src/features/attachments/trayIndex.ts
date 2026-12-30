@@ -68,6 +68,12 @@ export function parseNewThreadTrayKey(key: string): { host: string; target: stri
   };
 }
 
+/** The host a tray is kept under; null for one that names none. */
+export function trayHost(key: string): string | null {
+  const end = key.indexOf(TRAY_SEPARATOR);
+  return end < 0 ? null : key.slice(key.indexOf(":") + 1, end);
+}
+
 /** An optimistic thread's tray stays in memory: its temporary id may be reused. */
 export function isPersistentTrayKey(key: string): boolean {
   if (!key.startsWith(THREAD_TRAY_PREFIX)) return true;

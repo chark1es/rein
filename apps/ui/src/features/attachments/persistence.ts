@@ -30,6 +30,7 @@ export {
   type StoredBlobRef,
   type StoredTray,
   threadTrayKey,
+  trayHost,
 } from "./trayIndex";
 
 /**

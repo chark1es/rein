@@ -10,7 +10,7 @@
  * different threads never erase each other's.
  */
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "./drafts";
-import { formHostAt, onKeptMoved, threadPlace } from "./keptHost";
+import { formHostAt, onKeptTaken, threadPlace } from "./keptHost";
 import { freeSpareBytes } from "./spareBytes";
 import { hostRefused } from "./store/refusals";
 
@@ -70,12 +70,11 @@ export function createSideDrafts<T>(
   const partsOf = (key: string) => key.slice(prefix.length).split(".").map(decodeURIComponent);
 
   // An older build's entry is under its computer's own name now.
-  onKeptMoved((from, to) => {
+  onKeptTaken((from, to) => {
     const entry = entries.get(from);
     if (!entry) return;
     entries.delete(from);
-    if (!entries.has(to)) entries.set(to, entry);
-    if (pending.delete(from)) pending.add(to);
+    entries.set(to, entry);
   });
 
   function parseEntry(raw: string | null): Entry<T> | null {

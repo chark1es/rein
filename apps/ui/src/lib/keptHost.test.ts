@@ -9,10 +9,8 @@ import { referencesKey } from "./composerReferences";
 import { stashKey } from "./draftContents";
 import { draftStorageKey, drafts, parseDraftStorageKey } from "./drafts";
 import {
-  joinOwner,
   keptEntries,
-  keyNow,
-  moveOldTo,
+  mayGoTo,
   newThreadHost,
   ownedHost,
   parseKeptKey,
@@ -20,11 +18,11 @@ import {
   setKeptHosts,
   setOnlyOne,
   storedHost,
+  takeOldSlot,
   threadPlace,
 } from "./keptHost";
 import { writePendingDraftStart } from "./pendingStarts";
 import { approvalDrafts, formDrafts, queuedEdits } from "./sideDrafts";
-import { textPrint } from "./textPrint";
 
 const HOST = "host_studio";
 const [A, B] = ["paired:a", "paired:b"];
@@ -36,7 +34,8 @@ function twoStudios(): void {
   setKeptHosts({
     ofThread: (host, id) => (host !== HOST ? null : id === "t_a" ? A : id === "t_b" ? B : null),
     ofComputer: (machine) => (machine === "machine:a" ? A : B),
-    remember: () => true,
+    ofClient: (client) => (client as { owner: string }).owner,
+    remember: () => undefined,
   });
 }
 
@@ -162,7 +161,7 @@ describe("what an older build kept under the name alone", () => {
     expect(keys()).toEqual([moved(old)]);
   });
 
-  it("stays, with its files, where other words are there already", () => {
+  it("stays, with its files, where anything is there already", () => {
     localStorage.setItem(old, words("old words"));
     localStorage.setItem(tray, "{}");
     localStorage.setItem(moved(old), words("new words"));
@@ -190,14 +189,21 @@ describe("what an older build kept under the name alone", () => {
     expect(keys()).toEqual([moved(old)]);
   });
 
-  it("is used where it is while storage has no room for the copy", () => {
+  it("stays whole while storage has no room for all of it", () => {
     localStorage.setItem(old, words("old words"));
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
+    localStorage.setItem(tray, "{}");
+    const real = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key === moved(tray)) throw new DOMException("full", "QuotaExceededError");
+      real.call(this, key, value);
     });
     twoStudios();
-    expect(drafts.readThreadDraft(HOST, "t_a")).toBe("old words");
-    expect(keys()).toEqual([old]);
+    expect(drafts.readThreadDraft(HOST, "t_a")).toBe("");
+    expect(keys()).toEqual([old, tray].sort());
   });
 
   it("is found by a list that had read it before", () => {
@@ -210,122 +216,54 @@ describe("what an older build kept under the name alone", () => {
     expect(keys()).toEqual([]);
   });
 
-  it("is not guessed onto a computer for a next thread, unless only one has the name", () => {
+  it("goes to a next thread's box only when it opens and is certainly for it", () => {
     const slot = draftStorageKey("new-thread", HOST, "~/code");
+    const other = draftStorageKey("new-thread", HOST, "~/other");
     localStorage.setItem(slot, words("next task"));
+    localStorage.setItem(other, words("another"));
     twoStudios();
+    const place = newThreadHost(HOST);
+    expect(place).toBe(ownedHost(HOST, B));
     // Not known yet, and then known to be two.
     for (const answer of [null, false]) {
       setOnlyOne(() => answer);
-      expect(drafts.readNewThreadDraft(newThreadHost(HOST), "~/code")).toBe("");
-      expect(keys()).toEqual([slot]);
+      expect(takeOldSlot(place, "~/code")).toBe(false);
     }
-    setOnlyOne(() => true);
-    expect(drafts.readNewThreadDraft(newThreadHost(HOST), "~/code")).toBe("next task");
-    expect(keptEntries().map(({ host }) => host)).toEqual([ownedHost(HOST, B)]);
-  });
-
-  it("goes as a whole to the only computer that has the name, one conflict aside", () => {
-    const other = draftStorageKey("new-thread", HOST, "~/other");
-    localStorage.setItem(old, words("archived thread"));
-    localStorage.setItem(other, words("old"));
-    localStorage.setItem(moved(other), words("new"));
-    expect(moveOldTo(HOST, A)).toBe(true);
-    expect(keys()).toEqual([other, moved(other), moved(old)].sort());
-  });
-});
-
-describe("an owner that proved to be another one", () => {
-  it("gives it its words", () => {
-    twoStudios();
-    drafts.writeThreadDraft(HOST, "t_a", "still here");
-    drafts.flush();
-    expect(joinOwner(A, "machine:a")).toBe("moved");
-    expect(keptEntries().map(({ host }) => host)).toEqual([ownedHost(HOST, "machine:a")]);
-  });
-});
-
-describe("a move that did not come to its end", () => {
-  const from = draftStorageKey("new-thread", HOST, "~/code");
-  const to = draftStorageKey("new-thread", ownedHost(HOST, A), "~/code");
-  const move = (at: number, isCopied: boolean, text: string) =>
-    localStorage.setItem(
-      "rein.kept.move.x",
-      JSON.stringify({ at, isCopied, steps: [[from, to, textPrint(text)]] }),
-    );
-
-  it("is finished once every copy was there, whatever became of the copy", () => {
-    const old = words("old");
-    localStorage.setItem(from, old);
-    // The copy was sent already.
-    move(0, true, old);
-    expect(keptEntries()).toEqual([]);
-    expect(keys()).toEqual([]);
-  });
-
-  it("is undone when not every copy was", () => {
-    const old = words("old");
-    localStorage.setItem(from, old);
-    localStorage.setItem(to, old);
-    move(0, false, old);
-    expect(keptEntries().map(({ key }) => key)).toEqual([from]);
-    expect(keys()).toEqual([from]);
-  });
-
-  it("leaves alone what was written under the old name since", () => {
-    move(0, true, words("old"));
-    localStorage.setItem(from, words("newer"));
-    expect(keptEntries().map(({ key }) => key)).toEqual([from]);
-  });
-});
-
-describe("a move that another window makes", () => {
-  const from = draftStorageKey("new-thread", HOST, "~/code");
-  const own = ownedHost(HOST, A);
-  const to = draftStorageKey("new-thread", own, "~/code");
-  const NAME = "rein.kept.move.y";
-  const tell = (key: string, oldValue: string | null, newValue: string | null) =>
-    window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue }));
-  /** The other window's steps, and what this one hears of them. */
-  function moveElsewhere(value: string): void {
-    const note = JSON.stringify({
-      at: Date.now(),
-      isCopied: true,
-      steps: [[from, to, textPrint(value)]],
-    });
-    localStorage.setItem(to, value);
-    localStorage.setItem(NAME, note);
-    localStorage.removeItem(from);
-    localStorage.removeItem(NAME);
-    tell(to, null, value);
-    tell(NAME, null, note);
-    tell(from, value, null);
-    tell(NAME, note, null);
-  }
-
-  it("takes along what is typed in a box that is open under the old name", () => {
-    localStorage.setItem(from, words("old"));
-    expect(drafts.readNewThreadDraft(HOST, "~/code")).toBe("old");
-    drafts.writeNewThreadDraft(HOST, "~/code", "old, and more");
-    moveElsewhere(localStorage.getItem(from) ?? "");
-    expect(keyNow(from)).toBe(to);
-    drafts.flush();
-    expect(keys()).toEqual([to]);
-    expect(drafts.readNewThreadDraft(HOST, "~/code")).toBe("old, and more");
-  });
-
-  it("does not take the place of what was just typed here, nor go under it", () => {
-    const old = words("old");
-    localStorage.setItem(from, old);
-    drafts.writeNewThreadDraft(own, "~/code", "typed here");
-    moveElsewhere(old);
-    drafts.flush();
-    expect(drafts.readNewThreadDraft(own, "~/code")).toBe("typed here");
-    expect(localStorage.getItem(from)).toBe(old);
+    setOnlyOne((_name, owner) => owner === B);
+    expect(takeOldSlot(ownedHost(HOST, A), "~/code")).toBe(false);
+    expect(keys()).toEqual([slot, other].sort());
+    expect(takeOldSlot(place, "~/code")).toBe(true);
+    expect(drafts.readNewThreadDraft(place, "~/code")).toBe("next task");
+    // The other folder's waits for its own box.
     expect(
       keptEntries()
         .map(({ host }) => host)
         .sort(),
-    ).toEqual([HOST, own].sort());
+    ).toEqual([HOST, place].sort());
+  });
+
+  it("stays in a box that opened before its computer was known", () => {
+    setKeptHosts({
+      ofThread: () => null,
+      ofComputer: () => null,
+      ofClient: () => null,
+      remember: () => undefined,
+    });
+    drafts.writeThreadDraft(HOST, "t_a", "typed");
+    twoStudios();
+    // Its key does not change under it.
+    expect(drafts.readThreadDraft(HOST, "t_a")).toBe("typed");
+    drafts.flush();
+    expect(keys()).toEqual([old]);
+  });
+});
+
+describe("what a computer may be sent", () => {
+  it("is what is kept for it, and not for another one of the same name", () => {
+    twoStudios();
+    expect(mayGoTo(ownedHost(HOST, A), { owner: A })).toBe(true);
+    expect(mayGoTo(ownedHost(HOST, A), { owner: B })).toBe(false);
+    // Kept by a session that knows no computers, as the demo.
+    expect(mayGoTo(HOST, { owner: B })).toBe(true);
   });
 });

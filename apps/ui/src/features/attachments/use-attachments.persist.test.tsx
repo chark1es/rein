@@ -7,6 +7,7 @@ import type { Attachment, ClientRequest } from "@/gen";
 import {
   attachmentStorageKey,
   bytesToBase64,
+  newThreadTrayKey,
   type StoredAttachment,
   threadTrayKey,
 } from "./persistence";
@@ -394,6 +395,42 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
       context.mockRestore();
       encode.mockRestore();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("sends nothing of a waiting draft to another computer of the same name", async () => {
+    await load();
+    const kept = await import("@/lib/keptHost");
+    /** Whose computer the app is connected to now. */
+    let front = "machine:b";
+    kept.setKeptHosts({
+      ofThread: () => null,
+      ofComputer: () => front,
+      ofClient: () => front,
+      remember: () => undefined,
+    });
+    const tray = newThreadTrayKey(kept.ownedHost("host_a", "machine:a"), "~/code");
+    daemon.requests.length = 0;
+    try {
+      // The box is still the first computer's when the second one comes to the front.
+      const view = render(<Probe tray={tray} enabled={false} />);
+      act(() => void latest?.addFiles([new File(["abc"], "secret.txt", { type: "text/plain" })]));
+      view.rerender(<Probe tray={tray} />);
+      act(() => void latest?.addFiles([new File(["def"], "later.txt", { type: "text/plain" })]));
+      expect(await latest?.prepareSubmit({ signal: new AbortController().signal })).toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(daemon.requests).toEqual([]);
+      expect(latest?.tasks).toHaveLength(2);
+      // The first one is back: both go to it.
+      front = "machine:a";
+      view.rerender(<Probe tray={tray} />);
+      await waitFor(
+        () => expect(daemon.requests.filter(({ type }) => type === "begin_upload")).toHaveLength(2),
+        SLOW,
+      );
+    } finally {
+      cleanup();
+      kept.resetKeptHostsForTests();
     }
   });
 

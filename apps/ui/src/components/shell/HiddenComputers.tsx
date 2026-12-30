@@ -6,7 +6,7 @@ import { LazyModalOverlay, unsentDialog } from "@/components/shell/lazyDialogs";
 import { machineName } from "@/hooks/use-inbox-input";
 import { useLatest } from "@/hooks/use-latest";
 import { drafts, subscribeDraftChanges } from "@/lib/drafts";
-import { oldEntries, splitHost, storedHost } from "@/lib/keptHost";
+import { dropOldDraft, oldEntries, onKeptTaken, splitHost, storedHost } from "@/lib/keptHost";
 import type { UnsureHost } from "@/lib/oldHosts";
 import {
   connectedMachines,
@@ -41,7 +41,8 @@ function useUnsent({ target, owners, bare, replies, discardReply }: Asked): {
   const [changes, changed] = useReducer((count: number) => count + 1, 0);
   const [words, setWords] = useState<typeof import("@/lib/unsentWords") | null>(null);
   useEffect(() => {
-    const stops = [subscribeDraftChanges(changed)];
+    // A box can take words over as it renders.
+    const stops = [subscribeDraftChanges(changed), onKeptTaken(() => queueMicrotask(changed))];
     let isShown = true;
     // Only for a computer that is out of reach: the first screen has no other use for it.
     void import("@/lib/unsentWords").then(
@@ -86,7 +87,9 @@ function useUnsent({ target, owners, bare, replies, discardReply }: Asked): {
             text: draft.text,
             discard: () => {
               const slot = { ...draft, host: storedHost(draft.host) };
-              drafts.slots.clearIfRevision(slot, draft.revision);
+              // An old one's files and chips would else come to the next empty box.
+              const isGone = drafts.slots.clearIfRevision(slot, draft.revision);
+              if (isGone && splitHost(draft.host).owner === null) dropOldDraft(draft);
             },
           }),
         ),

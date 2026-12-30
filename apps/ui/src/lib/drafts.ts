@@ -1,7 +1,7 @@
 import type { HostId, RuntimeMode, ThreadId } from "@/gen";
 import { createAsLoaded } from "./asLoaded";
 import { setBounded } from "./boundedMap";
-import { LOCAL_THREAD_PREFIX, threadPlace } from "./keptHost";
+import { LOCAL_THREAD_PREFIX, oldHostOf, splitHost, threadPlace } from "./keptHost";
 import { type PullRequestStart, parsePullStart, samePullStart } from "./pullStart";
 import { isRuntimeMode } from "./runtimeMode";
 import { setFreeingSpares } from "./spareBytes";
@@ -109,7 +109,10 @@ function encodePart(value: string): string {
 
 /** `host` as the computer reports it for a thread, or as `newThreadHost` gives it. */
 export function draftStorageKey(scope: DraftScope, host: string, target: string): string {
-  const place = scope === "thread" ? threadPlace(host, target) : [host, target];
+  const { host: name, owner } = splitHost(host);
+  // One that is offered as it is stored (`storedHost`).
+  const kept = owner === "" ? name : host;
+  const place = scope === "thread" ? threadPlace(host, target) : [kept, target];
   return `${DRAFT_KEY_PREFIX}${scope}.${place.map(encodePart).join(".")}`;
 }
 
@@ -902,7 +905,9 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
   function readLastWorkspace(host: HostId): string {
     if (!storage) return "";
     try {
-      return storage.getItem(lastWorkspaceStorageKey(host)) ?? "";
+      const last = storage.getItem(lastWorkspaceStorageKey(host));
+      const old = last === null ? oldHostOf(host) : null;
+      return last ?? (old && storage.getItem(lastWorkspaceStorageKey(old))) ?? "";
     } catch {
       return "";
     }
