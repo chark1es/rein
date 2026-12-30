@@ -211,9 +211,10 @@ pub(super) async fn handle(
         ClientRequest::UngroupThreads {
             group_id,
             joined_before,
+            thread_ids,
         } => {
             let threads = manager
-                .ungroup_threads(&group_id, joined_before)
+                .ungroup_members(&group_id, joined_before, thread_ids.as_deref())
                 .await
                 .map_err(ManagerError::into_proto)?;
             conn.audit(

@@ -700,6 +700,12 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         joined_before: Option<DateTime<Utc>>,
+        /// Only these threads leave, while they are in this group and joined it
+        /// no later than `joined_before`. Needs `hello.ungroup_members`: an
+        /// older daemon ignores it and takes out every thread up to the cutoff.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thread_ids: Option<Vec<ThreadId>>,
     },
     /// Pin or unpin a thread only while it is still in group `group_id`
     /// (ADR-145): a device delivering a Pin group or Unpin group late, after

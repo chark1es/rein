@@ -243,6 +243,80 @@ async fn a_late_ungroup_leaves_members_that_joined_after_its_cutoff() {
     manager.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_late_join_does_not_extend_an_ungroup_to_other_members() {
+    let workspace = tempfile::tempdir().unwrap();
+    let host = HostId::new("host_groups");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    groups_on(&manager, true).await;
+    let other = finished(&manager, &host, workspace.path(), "Other device")
+        .await
+        .thread_id;
+    let late = finished(&manager, &host, workspace.path(), "Pending join")
+        .await
+        .thread_id;
+    manager
+        .set_thread_group(&other, Some(group("g1", "Beta", 0)))
+        .await
+        .unwrap();
+    let joined = manager
+        .set_thread_group(&late, Some(group("g1", "Beta", 0)))
+        .await
+        .unwrap()
+        .group
+        .unwrap()
+        .joined_at;
+    let ids = [late.clone(), ThreadId::new("unknown"), late.clone()];
+    assert!(
+        manager
+            .ungroup_members("g1", None, Some(&vec![late.clone(); MAX_GROUP_THREADS + 1]))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        manager
+            .ungroup_members("g1", None, Some(&[]))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        manager
+            .ungroup_members("g2", Some(joined), Some(&ids))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        manager
+            .ungroup_members(
+                "g1",
+                Some(joined - chrono::Duration::milliseconds(1)),
+                Some(&ids)
+            )
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        manager
+            .ungroup_members("g1", Some(joined), Some(&ids))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(manager.thread_summary(&late).await.unwrap().group.is_none());
+    assert!(
+        manager
+            .thread_summary(&other)
+            .await
+            .unwrap()
+            .group
+            .is_some()
+    );
+    manager.shutdown().await;
+}
+
 /// Group times are stamped at millisecond precision, the precision a client
 /// reads them at: two members that joined in the same millisecond share one
 /// join time, so an ungroup whose cutoff is either one's takes out both.

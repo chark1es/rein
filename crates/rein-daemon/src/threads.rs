@@ -715,6 +715,7 @@ mod extras;
 mod folders;
 mod goals;
 mod groups;
+pub(crate) use groups::MAX_GROUP_THREADS;
 mod guarded;
 pub(crate) mod moves;
 mod native_scrub;

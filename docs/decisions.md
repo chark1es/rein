@@ -11248,9 +11248,11 @@ its own computer, and every client merges members by id.
   changing an unrelated setting.
 - **Requests.** `SetThreadGroup { thread_id, group | null }` joins, moves or leaves (a thread
   already in that group keeps its join time and the newer name). `RenameThreadGroup { group }`
-  renames every member on that computer, and `UngroupThreads { group_id, joined_before? }` takes
-  every member there out, in any section (with `joined_before`, only members that joined at or
-  before it, checked under each thread's lock); both answer how many threads changed.
+  renames every member on that computer. `UngroupThreads { group_id, joined_before?, thread_ids? }`
+  removes members in any section. With `hello.ungroup_members`, a client may name up to 50
+  threads. An omitted list covers the whole group. An empty list changes nothing. The daemon
+  ignores unknown IDs and checks membership and any inclusive join cutoff under each thread's
+  lock. Both requests answer how many threads changed.
   `PinGroupMember { thread_id, group_id, pinned }` pins or unpins a thread only while it is still
   in that group (a queued Pin group or Unpin group). `CreateThread.group` is
   **New thread in group**: the thread joins once it exists, and a failed join leaves an ordinary
@@ -22202,9 +22204,12 @@ early, through one overlay for the whole list.
   keys picked at the press, so the order they land in does not matter. Joining a group still goes one by
   one, because a group lists its threads in the order they joined.
 - **An ungroup goes by the daemon's join times only.** A join still on its way shows with this device's
-  time, which must never be the cutoff. Once that join is answered, a second ungroup goes by the time its
-  computer gave it, read from there if the row does not say it yet. An ungroup names the group, so a thread
-  that another device moved to another group meanwhile stays there.
+  time, which must never be the cutoff. Once that join is answered, a second ungroup names that thread alone
+  (`thread_ids`) and goes by the time its computer gave the join, read from there if the row does not say it
+  yet. A later cutoff for the whole group would take out what other devices added in between. If the second one
+  fails, what is kept for the retry has the thread and its time too. A daemon that does not read `thread_ids`
+  (no `hello.ungroup_members`) is not asked: the thread stays in the group, in sight. An ungroup names the group,
+  so a thread that another device moved to another group meanwhile stays there.
 
 ### Consequences
 

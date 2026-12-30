@@ -3294,6 +3294,7 @@ impl Connection {
                                 self.state.host_load.current(),
                             )),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
+                            ungroup_members: Some(true),
                             thread_moves: if crate::remote::account_or_admin(
                                 &self.state.devices,
                                 &self.origin,

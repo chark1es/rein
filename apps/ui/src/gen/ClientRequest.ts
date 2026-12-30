@@ -627,7 +627,13 @@ group_id: string,
  * join time it saw, so a thread that joined since stays. Absent:
  * every thread here leaves.
  */
-joined_before?: string, } | { "type": "pin_group_member", 
+joined_before?: string, 
+/**
+ * Only these threads leave, while they are in this group and joined it
+ * no later than `joined_before`. Needs `hello.ungroup_members`: an
+ * older daemon ignores it and takes out every thread up to the cutoff.
+ */
+thread_ids?: Array<ThreadId>, } | { "type": "pin_group_member", 
 /**
  * Thread to pin or unpin.
  */
