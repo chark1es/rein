@@ -3,7 +3,7 @@ import { type ComponentProps, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 
 import { approvalPromptText } from "@/features/subagents/subagentStore";
-import { useAnswerPress } from "@/hooks/use-answer-press";
+import { usePress } from "@/hooks/use-press";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { ApprovalItem } from "@/lib/store/projection";
 
@@ -98,7 +98,7 @@ export function PlainQuestionFields({
   retry,
 }: QuestionProps & { retry: () => void }) {
   const { t } = useTranslation("threadShell");
-  const press = useAnswerPress();
+  const press = usePress();
   return (
     <div className="q-ask-qs">
       <RetryRow retry={retry} />

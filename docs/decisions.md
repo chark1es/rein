@@ -23201,13 +23201,10 @@ hold, buttons that did nothing.
 - **The chords belong to the thread's card only.** They stand down while the focus is in any other request, and
   under the composer's suggestions. The rule goes by where a card is, not by a list of kinds: whatever stands
   over the message box, floats over the page, or is a section or a form with a primary button of its own.
-- **An answer is decided when its press begins** (`usePress`, ADR-301), and a pointer's answers only where the
-  pointer went down (`useAnswerPress`). A request's card is another element than the one it takes the place of,
-  and a touch clicks what is under it when it is let go. `usePress` keeps a press with its element, so for the
-  new button it knows of none and takes the click for one that began just now. A key's or a screen reader's
-  click has no pointer and still counts. The approval's card, a question's choices, a guest's message, a shared
-  tool's card and the phone's sheet use it. A saved copy's buttons are replaced once the thread was read, and
-  neither the focus nor a held key goes over to the new ones.
+- **An answer is decided when its press begins** (`usePress`, ADR-301), also when its card has given way to
+  another by the release. The approval's card, a question's choices, a guest's message, a shared tool's card and
+  the phone's sheet use it. A saved copy's buttons are replaced once the thread was read, and neither the focus
+  nor a held key goes over to the new ones.
 - **Two guards for a held key, each for what the other leaves.** `keepFocus` drops the repeats of a key that was
   pressed on something else, on every control and field. `usePress` makes one press of a key held on the same
   button, which `keepFocus` lets repeat, as a browser does.

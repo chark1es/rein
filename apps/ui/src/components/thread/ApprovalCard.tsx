@@ -14,7 +14,7 @@ import {
 } from "@/features/subagents/subagentStore";
 import type { ApprovalDecision } from "@/gen";
 import { offerAnswer } from "@/hooks/approvalShortcut";
-import { useAnswerPress } from "@/hooks/use-answer-press";
+import { usePress } from "@/hooks/use-press";
 import { answerApproval } from "@/lib/answerApproval";
 import { optionDecision } from "@/lib/approvalOptions";
 import { tildePath } from "@/lib/format";
@@ -124,7 +124,7 @@ function ApprovalCardBody({
   const isQuestion = first.approvalKind === "question";
   const isPlan = first.approvalKind === "plan";
   const keepPlanning = () => respond("deny", feedback.trim() || undefined);
-  const press = useAnswerPress();
+  const press = usePress();
   /** What a press is a yes to: this answer to this request, as it reads now. */
   const about = (what: string) =>
     JSON.stringify([first.approvalId, what, saved, approvalPromptText(first)]);

@@ -17,8 +17,8 @@ import { SwapLabel } from "@/components/common/SwapLabel";
 import { foldMcpApproval, useMcpApprovalCards } from "@/features/mcp/approvals";
 import { respondMcpApproval } from "@/features/mcp/inventory";
 import type { McpShareApproval } from "@/gen";
-import { useAnswerPress } from "@/hooks/use-answer-press";
 import { useNow } from "@/hooks/use-now";
+import { usePress } from "@/hooks/use-press";
 import { formatRelativeTime } from "@/lib/i18n/durations";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { sshAvailable } from "@/lib/platform/sshShell";
@@ -57,7 +57,7 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
   const expiresAt = Date.parse(first.expires_at);
   const expiring = !(expiresAt - now > 0);
 
-  const press = useAnswerPress();
+  const press = usePress();
   const about = (what: string) =>
     JSON.stringify([first.approval_id, what, first.arguments_preview]);
   const answer = (decision: "approve" | "deny") => {

@@ -4,7 +4,7 @@ import { useId } from "react";
 import { useTranslation } from "react-i18next";
 
 import { approvalPromptText } from "@/features/subagents/subagentStore";
-import { useAnswerPress } from "@/hooks/use-answer-press";
+import { usePress } from "@/hooks/use-press";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { AnswerField } from "./AnswerField";
@@ -29,7 +29,7 @@ export function QuestionFields({
   onSend: (optionId: string) => void;
 }) {
   const { t } = useTranslation("threadShell");
-  const press = useAnswerPress();
+  const press = usePress();
   const baseId = useId();
   return (
     <div className="q-ask-qs">

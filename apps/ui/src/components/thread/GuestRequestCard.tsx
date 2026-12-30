@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { formatBytes } from "@/features/attachments/upload";
 import { dismissGuestRequest, sendGuestRequest, useGuest } from "@/features/guest/guestStore";
 import type { GuestRequest, ThreadId } from "@/gen";
-import { useAnswerPress } from "@/hooks/use-answer-press";
+import { usePress } from "@/hooks/use-press";
 import { absoluteTime } from "@/lib/format";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -44,7 +44,7 @@ function GuestRequestRow({
 }) {
   const { t } = useTranslation("thread");
   const attachments = request.attachments ?? [];
-  const press = useAnswerPress();
+  const press = usePress();
   // Sending it is a yes to the thread's permission mode as well.
   const mode = useApp((state) => state.threads[threadId]?.runtime_mode);
   const about = (what: string) =>
