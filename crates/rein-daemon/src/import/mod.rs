@@ -182,6 +182,7 @@ pub(crate) enum SkipReason {
     /// No record named a working directory.
     NoWorkingDirectory,
     DifferentProject,
+    UnresolvedFolder,
     /// The conversation has no visible message.
     Empty,
     /// Claude only ran commands and no model reply followed.
@@ -205,6 +206,7 @@ impl SkipReason {
             Self::BadStream => "a compressed Codex transcript could not be decoded",
             Self::ByteLimit => "a transcript exceeded the 4 GiB file or project limit",
             Self::Unreadable => "a transcript could not be read",
+            Self::UnresolvedFolder => "a conversation’s working folder could not be resolved",
             Self::DifferentProject => "a conversation did not belong to the selected project",
             Self::NoWorkingDirectory => "a transcript named no working folder",
             Self::Empty => "an empty conversation was skipped",
@@ -482,14 +484,26 @@ pub(crate) fn parse_time(value: Option<&str>) -> Option<DateTime<Utc>> {
 
 /// Finds the git checkout a folder belongs to, including linked worktrees.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct GitGroup {
-    key: String,
+struct Checkout {
+    git: bool,
     path: PathBuf,
     name: String,
 }
 
+fn checkout(cwd: &Path) -> Result<Checkout, SkipReason> {
+    let path = std::fs::canonicalize(cwd).map_err(|_| SkipReason::UnresolvedFolder)?;
+    if !path.is_dir() {
+        return Err(SkipReason::UnresolvedFolder);
+    }
+    Ok(git_group(&path).unwrap_or_else(|| Checkout {
+        git: false,
+        name: folder_name(&path),
+        path,
+    }))
+}
+
 fn find_git_root(start: &Path) -> Option<PathBuf> {
-    let mut dir = std::fs::canonicalize(start).ok()?;
+    let mut dir = start.to_path_buf();
     loop {
         if dir.join(".git").exists() {
             return Some(dir);
@@ -500,7 +514,7 @@ fn find_git_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
-fn git_group(start: &Path) -> Option<GitGroup> {
+fn git_group(start: &Path) -> Option<Checkout> {
     let root = find_git_root(start)?;
     let dot_git = root.join(".git");
     let (config, main) = if dot_git.is_dir() {
@@ -533,12 +547,12 @@ fn git_group(start: &Path) -> Option<GitGroup> {
         }
     };
     let remote = read_origin_url(&config);
-    let (key, name) = match remote.as_deref().and_then(github_repository) {
-        Some(repository) => (format!("github:{repository}"), repository),
-        None => (format!("path:{}", main.display()), folder_name(&main)),
-    };
-    Some(GitGroup {
-        key,
+    let name = remote
+        .as_deref()
+        .and_then(github_repository)
+        .unwrap_or_else(|| folder_name(&main));
+    Some(Checkout {
+        git: true,
         path: main,
         name,
     })
@@ -654,30 +668,20 @@ fn imported_key(source: ImportSource, session_id: Option<&str>, path: &Path, siz
     }
 }
 
-/// The selected checkout matters even when two clones share a GitHub key.
+/// The remote names the project. Only the canonical checkout identifies it.
 #[derive(Clone, Debug)]
 struct ProjectLocation {
-    key: String,
     root: PathBuf,
 }
 
 impl ProjectLocation {
     /// Check the working folder and return its sidebar grouping, if different.
     fn verify(&self, cwd: &Path, home: &Path) -> Result<Option<String>, SkipReason> {
-        if !cwd.is_dir() || is_under_downloads(cwd, home) {
+        let root = checkout(cwd)?.path;
+        if root != self.root || is_under_downloads(cwd, home) {
             return Err(SkipReason::DifferentProject);
         }
-        let (key, root) = match git_group(cwd) {
-            Some(git) => (git.key, git.path),
-            None => (format!("path:{}", cwd.display()), cwd.to_path_buf()),
-        };
-        if key != self.key || root != self.root {
-            return Err(SkipReason::DifferentProject);
-        }
-        Ok(
-            (cwd != root && normalise_path(cwd) != normalise_path(&root))
-                .then(|| root.display().to_string()),
-        )
+        Ok((cwd != root).then(|| root.display().to_string()))
     }
 }
 
@@ -689,7 +693,7 @@ fn observe_cwd(current: &mut Option<PathBuf>, value: &str) -> Result<(), SkipRea
         if previous == next {
             return Ok(());
         }
-        if !matches!((git_group(previous), git_group(next)), (Some(a), Some(b)) if a == b) {
+        if checkout(previous)?.path != checkout(next)?.path {
             return Err(SkipReason::DifferentProject);
         }
     }
@@ -1516,7 +1520,6 @@ fn scan_blocking(
                     already_imported: true,
                     codex_names: None,
                     project: ProjectLocation {
-                        key: key.clone(),
                         root: group.path.clone(),
                     },
                 });
@@ -1548,10 +1551,7 @@ fn scan_blocking(
             git,
             ..
         } = located;
-        let project = ProjectLocation {
-            key: key.clone(),
-            root: path.clone(),
-        };
+        let project = ProjectLocation { root: path.clone() };
         let group_key = key.clone();
         let group = groups.entry(key).or_insert_with(|| Group {
             key: group_key.clone(),
@@ -1741,7 +1741,7 @@ enum Examined {
 /// process launch, even for an archive containing many rollouts.
 #[derive(Default)]
 struct Heads {
-    identities: HashMap<PathBuf, Option<GitGroup>>,
+    identities: HashMap<PathBuf, Result<Checkout, SkipReason>>,
     cancel: Cancel,
     missing_decoder: bool,
 }
@@ -1785,25 +1785,17 @@ fn examine(
     if !peek.has_visible || is_under_downloads(&peek.cwd, home) {
         return Examined::Hidden;
     }
-    if !peek.cwd.is_dir() {
-        return Examined::Unusable(format!(
-            "A conversation ran in {}, which no longer exists.",
-            peek.cwd.display()
-        ));
-    }
     let identity = heads
         .identities
         .entry(peek.cwd.clone())
-        .or_insert_with(|| git_group(&peek.cwd));
-    let (key, path, name, git) = match identity {
-        Some(git) => (git.key.clone(), git.path.clone(), git.name.clone(), true),
-        None => (
-            format!("path:{}", peek.cwd.display()),
-            peek.cwd.clone(),
-            folder_name(&peek.cwd),
-            false,
-        ),
+        .or_insert_with(|| checkout(&peek.cwd));
+    let Ok(Checkout { path, name, git }) = identity else {
+        return Examined::Unusable(format!(
+            "A conversation ran in {}, which no longer exists or could not be resolved.",
+            peek.cwd.display()
+        ));
     };
+    let key = format!("path:{}", path.display());
     let head_key = imported_key(
         candidate.source,
         peek.session_id.as_deref(),
@@ -1816,9 +1808,9 @@ fn examine(
     Examined::Located(Box::new(Located {
         peek,
         key,
-        path,
-        name,
-        git,
+        path: path.clone(),
+        name: name.clone(),
+        git: *git,
         head_key,
         claim,
     }))

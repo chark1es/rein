@@ -1034,7 +1034,8 @@ async fn a_worktree_conversation_belongs_to_the_main_checkout() {
         1,
         "both conversations form one project"
     );
-    assert_eq!(scan.projects[0].key, "github:acme/api");
+    assert_eq!(scan.projects[0].name, "acme/api");
+    assert_eq!(scan.projects[0].key, format!("path:{}", main.display()));
     assert_eq!(scan.projects[0].path, main.display().to_string());
     assert_eq!(scan.projects[0].conversations, 2);
 

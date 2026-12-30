@@ -203,10 +203,7 @@ impl Lookup {
                     candidate,
                     already_imported: located.claim.is_some(),
                     codex_names,
-                    project: ProjectLocation {
-                        key: located.key,
-                        root: located.path,
-                    },
+                    project: ProjectLocation { root: located.path },
                 },
                 head_key: located.head_key,
                 check_id: named.is_some() || located.peek.named_session,

@@ -1042,3 +1042,67 @@ async fn a_cut_is_journaled_but_never_part_of_handoff_history() {
     );
     fixture.manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn clones_of_the_same_remote_are_separate_for_lookup_and_import() {
+    let f = Fixture::new().await;
+    let other = f.home.join("clone");
+    for path in [&f.workspace, &other] {
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        std::fs::write(
+            path.join(".git/config"),
+            "[remote \"origin\"]\nurl = https://github.com/acme/api.git\n",
+        )
+        .unwrap();
+    }
+    f.claude("one", Some("one"), "First checkout", 200);
+    f.claude_in(&other, "two", Some("two"), "Other checkout", 10);
+    let scan = f.import.scan().await;
+    assert_eq!(scan.projects.len(), 2);
+    assert!(
+        scan.projects
+            .iter()
+            .all(|p| p.name == "acme/api" && p.importable == 1)
+    );
+    assert_eq!(ids(&f.page(0, 10).await), ["one"]);
+    assert_eq!(
+        f.find(None).await.unwrap().session.session_id.as_deref(),
+        Some("one")
+    );
+    assert!(f.find(Some("two")).await.is_err());
+    f.import_project().await;
+    assert_eq!(f.threads().await, 1);
+    let registered = f.projects.list().await;
+    assert_eq!(registered.len(), 1);
+    assert_eq!(Path::new(&registered[0].path), f.workspace);
+    f.manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_non_git_folder_and_its_alias_are_one_project() {
+    let f = Fixture::new().await;
+    let alias = f.home.join("alias");
+    std::os::unix::fs::symlink(&f.workspace, &alias).unwrap();
+    let file = f.claude_in(&alias, "via-link", Some("via-link"), "Through alias", 10);
+    f.claude("direct", Some("direct"), "Direct", 200);
+    let body = std::fs::read_to_string(&file).unwrap();
+    let last = serde_json::json!({"type":"progress", "cwd":f.workspace});
+    std::fs::write(&file, format!("{body}{last}\n")).unwrap();
+    let scan = f.import.scan().await;
+    assert_eq!(scan.projects.len(), 1);
+    assert_eq!(scan.projects[0].key, f.key());
+    f.import_project().await;
+    assert_eq!(f.threads().await, 2);
+    assert_eq!(f.projects.list().await.len(), 1);
+    std::fs::remove_file(alias).unwrap();
+    assert!(
+        f.import
+            .scan()
+            .await
+            .warnings
+            .iter()
+            .any(|w| w.contains("could not be resolved"))
+    );
+    f.manager.shutdown().await;
+}
