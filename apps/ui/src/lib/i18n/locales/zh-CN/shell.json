@@ -99,7 +99,9 @@
     "answerUnclear": "你的回答可能没有送达。",
     "answerUnclearHint": "如果该请求还在这里，请再回答一次。",
     "answerOver": "该请求已不再等待。",
-    "answerOverHint": "它已在另一台设备上得到答复，或者已过期。"
+    "answerOverHint": "它已在另一台设备上得到答复，或者已过期。",
+    "approvedNext": "已批准。下一步在另一个页面。",
+    "openNext": "打开"
   },
   "skills": {
     "folderKept": "{{name}} 在“已移到一旁”中",

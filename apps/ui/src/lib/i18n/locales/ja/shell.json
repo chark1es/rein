@@ -99,7 +99,9 @@
     "answerUnclear": "回答が届かなかった可能性があります。",
     "answerUnclearHint": "リクエストがまだ表示されている場合は、もう一度回答してください。",
     "answerOver": "そのリクエストはもう待機していません。",
-    "answerOverHint": "別のデバイスで回答されたか、期限が切れました。"
+    "answerOverHint": "別のデバイスで回答されたか、期限が切れました。",
+    "approvedNext": "承認しました。次の手順は別のページにあります。",
+    "openNext": "開く"
   },
   "skills": {
     "folderKept": "{{name}} は「移動したスキル」にあります",

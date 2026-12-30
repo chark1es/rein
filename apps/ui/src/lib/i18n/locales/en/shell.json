@@ -101,7 +101,9 @@
     "answerUnclear": "Your answer may not have arrived.",
     "answerUnclearHint": "If the request is still here, answer it again.",
     "answerOver": "That request is no longer waiting.",
-    "answerOverHint": "It was answered on another device, or it ran out."
+    "answerOverHint": "It was answered on another device, or it ran out.",
+    "approvedNext": "Approved. The next step is on another page.",
+    "openNext": "Open"
   },
   "skills": {
     "folderKept": "{{name}} is under Moved aside",

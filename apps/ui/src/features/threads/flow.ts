@@ -25,7 +25,7 @@ import {
   routeThreadId,
   visibleInboxOrder,
 } from "@/lib/inbox";
-import { pressCount, typedCount } from "@/lib/personInput";
+import { typedCount } from "@/lib/personInput";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import {
   archiveThread,
@@ -36,12 +36,12 @@ import {
   type OnRefused,
   openNewThread,
   openThread,
-  screenMark,
   settleThread,
   settleThreads,
   summaryOf,
   toggleSettle,
   unarchiveThread,
+  untouchedMark,
 } from "@/lib/store/appStore";
 import { mergedRows, splitThreadId } from "@/lib/store/machines";
 import { groupOf, mergeGroups, sectionUnits, shownUnitRows } from "@/lib/threadGroups";
@@ -225,11 +225,6 @@ async function putAwayAndAdvance(
   return advanceWith(threadId, planForward(threadId, { wrap: true }), (onRefused) =>
     putAway(threadId, onRefused),
   );
-}
-
-/** Where the person is, and that they have pressed nothing since. */
-function untouchedMark(): string {
-  return `${screenMark()} ${pressCount()}`;
 }
 
 /**
