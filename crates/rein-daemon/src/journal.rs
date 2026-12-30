@@ -3172,6 +3172,14 @@ impl SqliteJournal {
             .await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS daemon_open_boot ON daemon_boots(through_seq) WHERE through_seq IS NULL")
             .execute(&self.pool).await?;
+        // A database created before this guard existed (or recovered
+        // without triggers) cannot vouch for the open run either.
+        sqlx::query(
+            "DELETE FROM daemon_boots WHERE through_seq IS NULL AND NOT EXISTS
+             (SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='daemon_untracked_writer')",
+        )
+        .execute(&self.pool)
+        .await?;
         sqlx::query(
             "CREATE TRIGGER IF NOT EXISTS daemon_untracked_writer AFTER INSERT ON daemon_wire_events
              WHEN NEW.boot_tracked IS NOT 1
@@ -9719,6 +9727,22 @@ mod tests {
         assert_eq!(journal.boot_end("original").await.unwrap(), None);
         journal.begin_boot("next").await.unwrap();
         assert_eq!(journal.boot_end("upgrade").await.unwrap(), Some(125));
+    }
+
+    #[tokio::test]
+    async fn a_copy_without_writer_tracking_cannot_certify_the_last_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite");
+        let journal = SqliteJournal::connect(&path).await.unwrap();
+        journal.begin_boot("unverified").await.unwrap();
+        sqlx::query("DROP TRIGGER daemon_untracked_writer")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        drop(journal);
+        let upgraded = SqliteJournal::connect(&path).await.unwrap();
+        upgraded.begin_boot("tracked").await.unwrap();
+        assert_eq!(upgraded.boot_end("unverified").await.unwrap(), None);
     }
 
     #[tokio::test]
