@@ -86,7 +86,19 @@ pub struct StoredRecord {
     pub answered: bool,
 }
 
+pub(super) struct ReservedRun {
+    pub id: String,
+    pub parent: ThreadId,
+    pub child: Option<ThreadId>,
+}
+
 impl StoredRecord {
+    pub(super) fn pending_stop(&self) -> bool {
+        // A peer stop can be owed even on a terminal card. A local cancel
+        // flag alone is historical once the run has finished.
+        self.stop_owed || (self.cancel_requested && !self.view.is_terminal())
+    }
+
     /// Timestamp used for `updated_at`.
     pub fn updated_at(&self) -> DateTime<Utc> {
         Utc::now()
@@ -205,10 +217,10 @@ impl SubagentStore {
 
     pub(super) async fn restore(
         &self,
-        reserved: &mut Vec<String>,
+        reserved: &mut Vec<ReservedRun>,
     ) -> Result<Vec<StoredRecord>, sqlx::Error> {
         let rows = sqlx::query(
-            "SELECT subagent_id, record_json FROM daemon_subagents ORDER BY created_at DESC",
+            "SELECT subagent_id, parent_thread_id, child_thread_id, record_json FROM daemon_subagents ORDER BY created_at DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -223,7 +235,13 @@ impl SubagentStore {
                 Some(record) if record.view.subagent_id.as_str() == id => records.push(record),
                 _ => {
                     tracing::warn!(%id, "reserving an unreadable subagent record");
-                    reserved.push(id);
+                    reserved.push(ReservedRun {
+                        id,
+                        parent: ThreadId::new(row.try_get::<String, _>("parent_thread_id")?),
+                        child: row
+                            .try_get::<Option<String>, _>("child_thread_id")?
+                            .map(ThreadId::new),
+                    });
                 }
             }
         }
@@ -348,6 +366,17 @@ mod tests {
             .unwrap();
         let mut held = Vec::new();
         assert!(store.restore(&mut held).await.unwrap().is_empty());
-        assert_eq!(held, vec![view.subagent_id.as_str().to_owned()]);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].id, view.subagent_id.as_str());
+        assert_eq!(held[0].parent, view.parent_thread_id);
+        assert_eq!(held[0].child, view.child_thread_id);
+        let mut cancelled = loaded[0].clone();
+        cancelled.cancel_requested = true;
+        cancelled.stop_owed = false;
+        assert!(cancelled.pending_stop());
+        cancelled.view.state = rein_protocol::SubagentState::Cancelled;
+        assert!(!cancelled.pending_stop());
+        cancelled.stop_owed = true;
+        assert!(cancelled.pending_stop());
     }
 }

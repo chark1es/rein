@@ -1101,11 +1101,17 @@ impl Inner {
         };
         let now = Instant::now();
         let now_ms = Utc::now().timestamp_millis();
+        self.threads.hold_unknown_runs(
+            reserved
+                .iter()
+                .map(|run| (run.parent.clone(), run.child.clone()))
+                .collect(),
+        );
         self.records
             .lock()
             .await
             .quarantined
-            .extend(reserved.into_iter().map(|id| (id, None)));
+            .extend(reserved.into_iter().map(|run| (run.id, None)));
         let mut restored = Vec::with_capacity(stored.len());
         for stored in stored {
             if stored.view.remote.is_none()
@@ -1119,7 +1125,7 @@ impl Inner {
                     crate::journal::HeldRun {
                         parent: stored.view.parent_thread_id.clone(),
                         active: stored.origin.is_none() && !stored.view.is_terminal(),
-                        stop_owed: stored.stop_owed || stored.cancel_requested,
+                        stop_owed: stored.pending_stop(),
                         wake_owed: stored.wake_owed,
                     },
                 );

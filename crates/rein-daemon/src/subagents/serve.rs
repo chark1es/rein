@@ -856,8 +856,11 @@ impl Inner {
             .await
             .quarantined
             .get(id.as_str())
-            .and_then(Option::as_ref)
-            == Some(&origin.machine)
+            .is_some_and(|owner| {
+                owner
+                    .as_ref()
+                    .is_none_or(|machine| machine == &origin.machine)
+            })
         {
             return Err(SubagentError::Conflict(format!(
                 "subagent {id} needs journal repair on this computer"
@@ -1885,6 +1888,17 @@ mod tests {
             manager.inner.ensure_owned(&other, &id).await,
             Err(SubagentError::NotFound(_))
         ));
+        manager
+            .inner
+            .records
+            .lock()
+            .await
+            .quarantined
+            .insert(id.as_str().to_owned(), None);
+        assert!(matches!(
+            manager.inner.ensure_owned(&owner, &id).await,
+            Err(SubagentError::Conflict(_))
+        ));
     }
 
     #[tokio::test]
@@ -2480,6 +2494,37 @@ mod tests {
         manager.inner.threads.shutdown().await;
         drop(manager);
         nothing_runs_after_a_restart(data.path(), home.path(), &id, &child, reset_at).await;
+    }
+
+    #[tokio::test]
+    async fn a_damaged_supervisor_keeps_its_parked_peer_child_on_hold() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let reset_at = chrono::Utc::now() + chrono::Duration::seconds(3);
+        let (manager, id, child) = parked_peer_child(data.path(), home.path(), reset_at).await;
+        manager.inner.threads.shutdown().await;
+        drop(manager);
+        let pool = sqlx::SqlitePool::connect(data.path().join("subagents.db").to_str().unwrap())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE daemon_subagents SET record_json='{' WHERE subagent_id=?")
+            .bind(id.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let (claude, sends) = rein_harness::FakeHarness::new().with_send_count();
+        let manager = lasting_host(data.path(), home.path(), claude).await;
+        assert!(matches!(
+            manager.inner.ensure_owned(&laptop(), &id).await,
+            Err(SubagentError::Conflict(_))
+        ));
+        let wait = (reset_at - chrono::Utc::now()).to_std().unwrap_or_default()
+            + Duration::from_millis(800);
+        tokio::time::sleep(wait).await;
+        assert!(manager.inner.threads.resume_now(&child).await.is_err());
+        assert_eq!(sends.get(), 0);
+        manager.inner.threads.shutdown().await;
     }
 
     /// GPT P0 r4: the laptop stops its child while a usage limit has it

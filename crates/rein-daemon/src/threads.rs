@@ -1334,6 +1334,7 @@ struct Inner {
     /// the lookup then reports the thread as gone.
     start_index: std::sync::Mutex<HashMap<String, ThreadId>>,
     /// No live handle, but these identities are still taken (ADR-302).
+    unknown_runs: std::sync::OnceLock<Vec<(ThreadId, Option<ThreadId>)>>,
     quarantined: std::sync::OnceLock<HashMap<ThreadId, crate::journal::QuarantinedThread>>,
     recovered: std::sync::RwLock<HashMap<ThreadId, ThreadHandle>>,
     ticker: std::sync::Mutex<Option<JoinHandle<()>>>,
@@ -8087,6 +8088,7 @@ impl ThreadManager {
             opened_at: std::time::SystemTime::now(),
             native_tails: native_tails::NativeTails::default(),
             start_index: std::sync::Mutex::new(HashMap::new()),
+            unknown_runs: Default::default(),
             quarantined: Default::default(),
             recovered: Default::default(),
             ticker: std::sync::Mutex::new(None),
@@ -9589,53 +9591,69 @@ impl ThreadManager {
         }
     }
 
+    // The supervisor stores these identities independently of the run JSON.
+    // A normal workflow releasing its pause cannot release a repair hold.
+    pub(crate) fn hold_unknown_runs(&self, runs: Vec<(ThreadId, Option<ThreadId>)>) {
+        let _ = self.inner.unknown_runs.set(runs);
+    }
+
     pub(crate) fn held_child_count(&self, parent: &ThreadId) -> usize {
-        self.inner.quarantined.get().map_or(0, |held| {
-            held.values()
-                .filter(|row| {
-                    row.run.get().map_or_else(
-                        || {
-                            row.delegated
-                                && row
-                                    .parent
-                                    .as_ref()
-                                    .map_or(true, |id| id.as_ref() == Some(parent))
-                        },
-                        |run| (run.active || run.stop_owed) && &run.parent == parent,
-                    )
-                })
-                .count()
-        })
+        self.inner.unknown_children(parent)
+            + self.inner.quarantined.get().map_or(0, |held| {
+                held.values()
+                    .filter(|row| {
+                        row.run.get().map_or_else(
+                            || {
+                                row.delegated
+                                    && row
+                                        .parent
+                                        .as_ref()
+                                        .map_or(true, |id| id.as_ref() == Some(parent))
+                            },
+                            |run| (run.active || run.stop_owed) && &run.parent == parent,
+                        )
+                    })
+                    .count()
+            })
     }
 
     /// A move carries finished descendants too, including those beyond
     /// the preview limit. Walk upward from every unreadable row.
     pub(crate) fn owns_damaged_descendant(&self, root: &ThreadId) -> bool {
-        let Some(held) = self.inner.quarantined.get().filter(|held| !held.is_empty()) else {
+        let held = self.inner.quarantined.get();
+        let unknown = self.inner.unknown_runs.get();
+        if held.is_none_or(|h| h.is_empty()) && unknown.is_none_or(|h| h.is_empty()) {
             return false;
-        };
+        }
         let parents = self
             .inner
             .family_parents
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        held.values().any(|row| {
-            let Ok(parent) = &row.parent else { return true };
-            parent
-                .iter()
-                .chain(row.run.get().map(|run| &run.parent))
-                .any(|mut id| {
-                    let mut seen = HashSet::new();
-                    while seen.insert(id) {
-                        if id == root {
-                            return true;
-                        }
-                        let Some(next) = parents.get(id) else { break };
-                        id = next;
-                    }
-                    false
+        let belongs = |id: &ThreadId| {
+            let mut current = id;
+            let mut seen = HashSet::new();
+            while seen.insert(current) {
+                if current == root {
+                    return true;
+                }
+                let Some(next) = parents.get(current) else {
+                    break;
+                };
+                current = next;
+            }
+            false
+        };
+        unknown.is_some_and(|runs| runs.iter().any(|(parent, _)| belongs(parent)))
+            || held.is_some_and(|rows| {
+                rows.values().any(|row| {
+                    let Ok(parent) = &row.parent else { return true };
+                    parent
+                        .iter()
+                        .chain(row.run.get().map(|run| &run.parent))
+                        .any(belongs)
                 })
-        })
+            })
     }
 
     pub(crate) fn blocked_by_child(&self, parent: &ThreadId) -> bool {
@@ -17832,6 +17850,9 @@ impl ThreadManager {
         for handle in handles {
             let (thread_id, turn_id) = {
                 let record = handle.lock().await;
+                if self.inner.supervisor_held(&record.meta.thread_id) {
+                    continue;
+                }
                 let Some(mark) = record.meta.restart.interrupted.as_ref() else {
                     continue;
                 };
@@ -20886,8 +20907,30 @@ impl Inner {
         root
     }
 
+    fn supervisor_held(&self, child: &ThreadId) -> bool {
+        self.unknown_runs
+            .get()
+            .is_some_and(|runs| runs.iter().any(|(_, id)| id.as_ref() == Some(child)))
+    }
+
+    fn unknown_children(&self, parent: &ThreadId) -> usize {
+        self.unknown_runs
+            .get()
+            .into_iter()
+            .flatten()
+            .filter(|(id, child)| {
+                id == parent
+                    && !child.as_ref().is_some_and(|child| {
+                        self.quarantined
+                            .get()
+                            .is_some_and(|held| held.contains_key(child))
+                    })
+            })
+            .count()
+    }
+
     fn blocked_by_child(&self, parent: &ThreadId) -> bool {
-        self.held_children_of(parent).next().is_some()
+        self.held_children_of(parent).next().is_some() || self.unknown_children(parent) > 0
     }
 
     fn held_children_of<'a>(
@@ -20909,6 +20952,11 @@ impl Inner {
     }
 
     async fn handle(&self, thread_id: &ThreadId) -> Result<ThreadHandle, ManagerError> {
+        if self.supervisor_held(thread_id) {
+            return Err(ManagerError::Conflict(
+                "This child’s saved supervisor record needs repair.".into(),
+            ));
+        }
         if self
             .quarantined
             .get()
@@ -30167,7 +30215,10 @@ impl Inner {
         let _switch = switch_lock.lock().await;
         let (needs_session, stale) = {
             let mut record = handle.lock().await;
-            if record.closed || record.active.is_none() {
+            if self.supervisor_held(&record.meta.thread_id)
+                || record.closed
+                || record.active.is_none()
+            {
                 return;
             }
             if record
@@ -30306,10 +30357,11 @@ impl Inner {
             return Err("metering is not enabled".into());
         };
         // Unlike a deleted thread, one awaiting repair still owns its pause.
-        if self
-            .quarantined
-            .get()
-            .is_some_and(|ids| ids.contains_key(&schedule.thread_id))
+        if self.supervisor_held(&schedule.thread_id)
+            || self
+                .quarantined
+                .get()
+                .is_some_and(|ids| ids.contains_key(&schedule.thread_id))
         {
             return Ok(None);
         }
@@ -31018,7 +31070,10 @@ impl Inner {
             .copied()
             .unwrap_or(0)
             .saturating_add(
-                u32::try_from(self.held_children_of(thread_id).count()).unwrap_or(u32::MAX),
+                u32::try_from(
+                    self.held_children_of(thread_id).count() + self.unknown_children(thread_id),
+                )
+                .unwrap_or(u32::MAX),
             )
     }
 
@@ -33503,9 +33558,35 @@ mod tests {
             .execute(journal.sql_pool().unwrap())
             .await
             .unwrap();
+        journal
+            .upsert_thread(&ThreadMeta::for_tests(
+                parent.clone(),
+                host.clone(),
+                HarnessKind::Codex,
+                Utc::now(),
+            ))
+            .await
+            .unwrap();
         let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
         assert!(manager.owns_damaged_descendant(&parent));
         assert_eq!(manager.held_child_count(&parent), 0);
+        manager.hold_recovered_run(
+            &meta.thread_id,
+            crate::journal::HeldRun {
+                parent: parent.clone(),
+                active: false,
+                stop_owed: false,
+                wake_owed: false,
+            },
+        );
+        assert!(!manager.blocked_by_child(&parent));
+        let target = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            manager
+                .move_thread_to_project(&parent, target.path().to_str().unwrap())
+                .await,
+            Err(ManagerError::Conflict(_))
+        ));
         manager.shutdown().await;
     }
 
