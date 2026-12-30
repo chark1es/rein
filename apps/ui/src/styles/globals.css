@@ -14,6 +14,12 @@
   min-height: 0;
 }
 
+/* Where the focus waits when its control went away (`focusPlace`): a part of the
+   page, not something to press, so no ring is drawn around it. */
+[data-focus-place]:focus {
+  outline: none;
+}
+
 /* Tailwind preflight leaves buttons UA-centred; the prototype inherits. */
 button {
   text-align: inherit;
@@ -22,7 +28,7 @@ button {
 /* Browser surfaces belong to the system: scrollbars, caret, selection. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--line-2) transparent;
+  scrollbar-color: var(--scroll-thumb) transparent;
 }
 
 ::-webkit-scrollbar {
@@ -35,7 +41,7 @@ button {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--line-2);
+  background: var(--scroll-thumb);
   border: 3px solid transparent;
   background-clip: content-box;
   border-radius: 999px;
@@ -377,6 +383,7 @@ button {
   .stream-prose pre {
     margin: 0;
     overflow-x: auto;
+    /* A sideways swipe at the end of the code is not the browser's Back. */
     overscroll-behavior-x: contain;
   }
 

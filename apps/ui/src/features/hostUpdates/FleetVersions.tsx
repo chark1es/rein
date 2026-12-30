@@ -23,6 +23,7 @@ import {
   useFleet,
 } from "./HostUpdates";
 import {
+  aboutToAnswer,
   collectUpdateTargets,
   type FleetMachine,
   machineBehind,
@@ -61,8 +62,11 @@ function Fleet({ machines, desktop }: { machines: MachineSummary[]; desktop: boo
   const { t } = useTranslation("settings");
   const { list, target } = useFleet(machines);
   const runs = useHostUpdates((state) => state.runs);
-  const probing = useHostUpdates((state) => Object.keys(state.probing).length > 0);
+  const probing = useHostUpdates((state) => state.probing);
+  const probed = useHostUpdates((state) => state.probed);
   const { targets, skipped } = collectUpdateTargets(list, target);
+  const waiting = aboutToAnswer(skipped, probing, probed);
+  const checking = waiting.size > 0 || Object.keys(probing).length > 0;
   // A machine removed on this device is not counted: nothing here updates it.
   const behindMachines = list.filter(
     (machine) => !machine.removed && machineBehind(machine, target),
@@ -72,16 +76,20 @@ function Fleet({ machines, desktop }: { machines: MachineSummary[]; desktop: boo
   // names them only when they share it.
   const versions = new Set(behindMachines.map((machine) => machineTarget(machine, target)));
   const running = list.filter((machine) => runs[machine.machineId] !== undefined);
-  const { stops, unheard } = versionStops(list, target);
+  const { stops, unheard: silent } = versionStops(list, target);
+  const unheard = silent.filter((machine) => !waiting.has(machine.machineId));
   const summary =
     behind > 0
       ? versions.size === 1
         ? t("hostUpdate.behind", { count: behind, version: [...versions][0] })
         : t("hostUpdate.behindMixed", { count: behind })
-      : probing
+      : checking
         ? null
         : t("hostUpdate.current", { version: target });
-  const rest = running.length > 0 ? [] : skipped.filter((entry) => !QUIET.has(entry.reason));
+  const rest =
+    running.length > 0
+      ? []
+      : skipped.filter((entry) => !QUIET.has(entry.reason) && !waiting.has(entry.machineId));
   return (
     <div className="q-group q-settings-visual">
       <div className="q-group-head">
@@ -98,7 +106,7 @@ function Fleet({ machines, desktop }: { machines: MachineSummary[]; desktop: boo
             summary
           )}
           {desktop && targets.length > 0 ? ` ${t("hostUpdate.thisAppLast")}` : null}
-          {unheard.length > 0 && !probing
+          {unheard.length > 0
             ? ` ${t("hostUpdate.unheard", {
                 machines: formatList(unheard.map((machine) => machine.name)),
               })}`

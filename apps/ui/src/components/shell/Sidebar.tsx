@@ -32,6 +32,7 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ThreadSections } from "@/components/inbox/ThreadSections";
 import { RenameComputerDialog } from "@/components/shell/lazyDialogs";
+import { preloadPanes, warmOn } from "@/components/shell/lazyPanes";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import {
   Menu,
@@ -52,7 +53,8 @@ import {
 } from "@/features/harnesses/harnessStore";
 import { SidebarHarnessPill } from "@/features/harnesses/SidebarHarnessPill";
 import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
-import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/inventory";
+import { usePendingMcpApprovals } from "@/features/mcp/approvals";
+import { loadMcpServers, useMcp } from "@/features/mcp/inventory";
 import { serverStatus } from "@/features/mcp/status";
 import { useMemory } from "@/features/memory/store";
 import {
@@ -109,6 +111,7 @@ import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { windowCaptureOffered } from "@/lib/platform/windowCapture";
 import { isSettingsRoute } from "@/lib/router";
 import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/settings";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import {
   getState,
   loadThreads,
@@ -125,6 +128,7 @@ import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
 import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
 import { hostStatus } from "./hostStatus";
+import { McpApprovalsAway } from "./McpApprovalNotice";
 import { useSidebarOfflineNotice } from "./useConnectionProblem";
 
 const SKELETON_WIDTHS: Array<[string, string]> = [
@@ -596,6 +600,14 @@ const DESTINATIONS: Array<{
   },
 ];
 
+/** What each footer button opens, loaded when a pointer or focus reaches it. */
+const DESTINATION_CODE: Record<Destination, ReturnType<typeof warmOn>> = {
+  pr: warmOn(() => preloadPanes.pullRequests()),
+  issues: warmOn(() => preloadPanes.issues()),
+  usage: warmOn(() => preloadPanes.usage()),
+  settings: warmOn(() => preloadPanes.settings()),
+};
+
 function SidebarFooter({
   destination,
   loading,
@@ -616,70 +628,74 @@ function SidebarFooter({
   const hostLine = hostStatus({ loading, offline, rows, noComputer });
 
   return (
-    <div className="q-side-ft">
-      <Menu open={popoverOpen} onOpenChange={setPopoverOpen}>
-        <Tip label={t("footer.hostsButton")}>
-          <MenuTrigger className={cn("q-hostbtn", popoverOpen && "on")}>
-            {hostLine.icon === "orb" ? (
-              <AgentGlyph
-                glyph={{
-                  kind: "orb",
-                  state: "breathing",
-                  speed: 0.35,
-                  label: t("footer.connecting"),
-                }}
-                size={14}
-              />
-            ) : hostLine.icon === "off" ? (
-              <span className="q-faint" style={{ display: "inline-flex" }}>
-                <WifiOffIcon className="q-icon s14" aria-hidden />
-              </span>
-            ) : (
-              <span className="q-dot on" />
-            )}
-            <span>{hostLine.text}</span>
-            <ChevronDownIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
-          </MenuTrigger>
-        </Tip>
-        <HostsMenuContent
-          rows={rows}
-          connection={connection}
-          onClose={() => setPopoverOpen(false)}
-          onRename={setRenaming}
-        />
-      </Menu>
-      <RenameComputerDialog target={renaming} onClose={() => setRenaming(null)} />
-      {DESTINATIONS.map((item) => (
-        <Tip
-          key={item.key}
-          label={t(`footer.${item.key}`)}
-          {...(item.command ? { command: item.command } : {})}
-        >
-          <button
-            type="button"
-            className={cn("q-ibtn q-side-dest", destination === item.key && "on")}
-            aria-current={destination === item.key ? "page" : undefined}
-            aria-label={t(`footer.${item.key}`)}
-            onClick={() =>
-              navigate({
-                kind: "placeholder",
-                surface:
-                  item.key === "pr"
-                    ? "pulls"
-                    : item.key === "issues"
-                      ? "issues"
-                      : item.key === "usage"
-                        ? "usage"
-                        : "settings",
-                path: item.path,
-              })
-            }
+    <>
+      <McpApprovalsAway />
+      <div className="q-side-ft">
+        <Menu open={popoverOpen} onOpenChange={setPopoverOpen}>
+          <Tip label={t("footer.hostsButton")}>
+            <MenuTrigger className={cn("q-hostbtn", popoverOpen && "on")}>
+              {hostLine.icon === "orb" ? (
+                <AgentGlyph
+                  glyph={{
+                    kind: "orb",
+                    state: "breathing",
+                    speed: 0.35,
+                    label: t("footer.connecting"),
+                  }}
+                  size={14}
+                />
+              ) : hostLine.icon === "off" ? (
+                <span className="q-faint" style={{ display: "inline-flex" }}>
+                  <WifiOffIcon className="q-icon s14" aria-hidden />
+                </span>
+              ) : (
+                <span className="q-dot on" />
+              )}
+              <span>{hostLine.text}</span>
+              <ChevronDownIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
+            </MenuTrigger>
+          </Tip>
+          <HostsMenuContent
+            rows={rows}
+            connection={connection}
+            onClose={() => setPopoverOpen(false)}
+            onRename={setRenaming}
+          />
+        </Menu>
+        <RenameComputerDialog target={renaming} onClose={() => setRenaming(null)} />
+        {DESTINATIONS.map((item) => (
+          <Tip
+            key={item.key}
+            label={t(`footer.${item.key}`)}
+            {...(item.command ? { command: item.command } : {})}
           >
-            <item.icon className="q-icon" strokeWidth={1.5} aria-hidden />
-          </button>
-        </Tip>
-      ))}
-    </div>
+            <button
+              type="button"
+              className={cn("q-ibtn q-side-dest", destination === item.key && "on")}
+              aria-current={destination === item.key ? "page" : undefined}
+              aria-label={t(`footer.${item.key}`)}
+              {...DESTINATION_CODE[item.key]}
+              onClick={() =>
+                navigate({
+                  kind: "placeholder",
+                  surface:
+                    item.key === "pr"
+                      ? "pulls"
+                      : item.key === "issues"
+                        ? "issues"
+                        : item.key === "usage"
+                          ? "usage"
+                          : "settings",
+                  path: item.path,
+                })
+              }
+            >
+              <item.icon className="q-icon" strokeWidth={1.5} aria-hidden />
+            </button>
+          </Tip>
+        ))}
+      </div>
+    </>
   );
 }
 
@@ -731,13 +747,13 @@ function OfflineNotice({
 function useNeedsYouCount(): number {
   // Every connected computer's threads (ADR-115).
   const threads = useInboxInput().threads;
-  const approvals = useMcp((state) => state.approvals);
+  const approvals = usePendingMcpApprovals().length;
   const now = useInboxNow(Object.values(threads));
   return useMemo(
     () =>
       Object.values(threads).filter(
         (thread) => !isSnoozed(thread, now) && needsAttention(thread, now),
-      ).length + pendingMcpApprovals(approvals).length,
+      ).length + approvals,
     [threads, approvals, now],
   );
 }
@@ -861,38 +877,6 @@ function ThreadsSidebar() {
         </div>
       </div>
 
-      {!error && !noComputer && !frontAsleep && showOfflineNotice ? (
-        <OfflineNotice
-          connection={{ lastConnectedAt }}
-          remoteName={stored?.machineName ?? null}
-          onReconnect={() => void loadThreads()}
-        />
-      ) : null}
-
-      {error ? (
-        <div className="q-banner err q-side-banner">
-          <span className="ic">
-            <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          </span>
-          <span className="grow">
-            <b>{unreachableHostLine(hosts, t)}</b>{" "}
-            {errorWords(error).hint ?? t("unreachable.cached")}
-          </span>
-          {connection.status === "offline" && stored ? (
-            <UseThisMachineButton compact />
-          ) : (
-            <button
-              type="button"
-              className="q-btn ghost q-inline-end"
-              style={{ height: 24 }}
-              onClick={() => void loadThreads()}
-            >
-              {t("common:retry")}
-            </button>
-          )}
-        </div>
-      ) : null}
-
       <div className="q-side-list q-scroll">
         {noComputer ? // The main pane says "No computer connected" and offers Add a computer,
         // and the footer names the state; projects and threads live on a
@@ -969,6 +953,40 @@ function ThreadsSidebar() {
         )}
       </div>
 
+      {/* With the other late notices, so only the end of the list gives way and
+          no row moves under the pointer. */}
+      {!error && !noComputer && !frontAsleep && showOfflineNotice ? (
+        <OfflineNotice
+          connection={{ lastConnectedAt }}
+          remoteName={stored?.machineName ?? null}
+          onReconnect={() => void loadThreads()}
+        />
+      ) : null}
+
+      {error ? (
+        <div className="q-banner err q-side-banner">
+          <span className="ic">
+            <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          </span>
+          <span className="grow">
+            <b>{unreachableHostLine(hosts, t)}</b>{" "}
+            {errorWords(error).hint ?? t("unreachable.cached")}
+          </span>
+          {connection.status === "offline" && stored ? (
+            <UseThisMachineButton compact />
+          ) : (
+            <button
+              type="button"
+              className="q-btn ghost q-inline-end"
+              style={{ height: 24 }}
+              onClick={() => void loadThreads()}
+            >
+              {t("common:retry")}
+            </button>
+          )}
+        </div>
+      ) : null}
+
       <SidebarLoadGate />
 
       <SidebarHarnessPill
@@ -998,6 +1016,8 @@ function SettingsSidebar() {
   const loading = useApp((state) => state.loadingThreads);
   const rows = useHostRows();
   const mcpServers = useMcp((state) => state.servers);
+  // Blank until the list was read once: a count never claims 0 while it loads.
+  const mcpKnown = useMcp((state) => state.checkedAt !== null || state.servers.length > 0);
   const hosts = useApp((state) => state.hosts);
   const skillInventory = useSkills((state) => state.inventory);
   const skills = skillInventory?.skills ?? NO_SKILLS;
@@ -1192,6 +1212,8 @@ function SettingsSidebar() {
             autoCorrect="off"
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
+              // The key that confirms or cancels a Japanese or Chinese word.
+              if (isImeKey(event)) return;
               if (event.key === "Escape" && query) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -1234,7 +1256,7 @@ function SettingsSidebar() {
                   }}
                 >
                   <span className="lbl">{t("settingsNav.mcpServers")}</span>
-                  <span className="ct q-num">{mcpServers.length}</span>
+                  <span className="ct q-num">{mcpKnown ? mcpServers.length : ""}</span>
                 </button>
                 {/* Empty, the list would still add its padding and a flex gap and nudge Skills down. */}
                 {showMcpSubrows ? (
@@ -1272,7 +1294,7 @@ function SettingsSidebar() {
                 }}
               >
                 <span className="lbl">{t("settingsNav.skills")}</span>
-                <span className="ct q-num">{skills.length}</span>
+                <span className="ct q-num">{skillInventory ? skills.length : ""}</span>
               </button>
             ) : null}
             {showWorkflows ? (

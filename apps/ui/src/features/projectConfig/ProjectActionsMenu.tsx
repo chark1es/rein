@@ -1,8 +1,13 @@
 import { PlayIcon } from "lucide-react";
-import { Suspense, useEffect } from "react";
+import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
-import { lazyPane, PANE_NAMESPACES, PaneLoadBoundary } from "@/components/shell/lazyPanes";
+import {
+  LoadedPane,
+  lazyPane,
+  PANE_NAMESPACES,
+  PaneLoadBoundary,
+} from "@/components/shell/lazyPanes";
 import { Menu, MenuContent, MenuNote, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import type { ProjectConfigView, ThreadSummary } from "@/gen";
@@ -37,9 +42,12 @@ function Items(props: { summary: ThreadSummary; view: ProjectConfigView; label?:
       )}
     >
       {(attempt) => (
-        <Suspense key={attempt} fallback={<MenuNote>{t("loading")}</MenuNote>}>
-          <rows.current {...props} />
-        </Suspense>
+        <LoadedPane
+          key={attempt}
+          pane={rows}
+          props={props}
+          fallback={<MenuNote>{t("loading")}</MenuNote>}
+        />
       )}
     </PaneLoadBoundary>
   );

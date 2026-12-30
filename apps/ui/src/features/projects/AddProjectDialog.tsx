@@ -35,6 +35,7 @@ import { isWindowsPath, wslDistroFromPlatform } from "@/features/wsl/wslPaths";
 import { translatePathForWsl } from "@/features/wsl/wslStore";
 import type { DirectoryListing, ProjectSource } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import {
   closeAddProject,
   connectedMachines,
@@ -192,7 +193,7 @@ function FolderBrowser({
           autoCorrect="off"
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") {
+            if (event.key === "Enter" && !isImeKey(event)) {
               event.preventDefault();
               openPath(draft.trim() || "~");
             }
@@ -550,7 +551,7 @@ export function AddProjectDialog() {
   };
 
   const submitOnEnter = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter") {
+    if (event.key === "Enter" && !isImeKey(event)) {
       event.preventDefault();
       void submit();
     }

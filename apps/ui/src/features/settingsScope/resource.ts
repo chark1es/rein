@@ -645,6 +645,11 @@ export function useComputerSetting<T extends object>(
   error: ProtoError | null;
   /** A read is on its way. */
   loading: boolean;
+  /**
+   * Nothing is known yet, and an answer or a refusal is coming: from the first
+   * render, before the read has started, and never after a read that failed.
+   */
+  waiting: boolean;
   saving: boolean;
   save: (change: ScopedChange<T>) => Promise<boolean>;
   /** Reads the computer's value again (Try again). */
@@ -672,6 +677,7 @@ export function useComputerSetting<T extends object>(
     value: shownValue(entry),
     error: entry.error,
     loading: entry.loading,
+    waiting: ready && entry.base === null && entry.error === null,
     saving: entry.pending.length > 0,
     save: (change) => saveScoped(resource, [computer], change, field),
     reload: () => void loadScoped(resource, computer.key),

@@ -1,5 +1,5 @@
 /**
- * Whether a new-device or WSL notice card, floating over the pane
+ * Whether a notice card (a tool approval, the connection, a new device, WSL), floating over the pane
  * (`.q-notice-float`), meets where a native page is drawn: the page would
  * draw over the card's buttons, so it is hidden while they meet. Only the
  * part of a card inside its scrolling float counts.

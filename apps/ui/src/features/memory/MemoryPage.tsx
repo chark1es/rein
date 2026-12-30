@@ -96,7 +96,8 @@ export function MemoryPage({ path }: { path: string }) {
     return <MemoryListShell loading />;
   }
   if (!settings.settings.enabled) return <MemoryUnavailable kind="off" />;
-  if (id) return <MemoryDetail id={decodeURIComponent(id)} />;
+  // Keyed: Accept and Reject on one suggestion are never the next one's.
+  if (id) return <MemoryDetail key={id} id={decodeURIComponent(id)} />;
   return <MemoryList />;
 }
 

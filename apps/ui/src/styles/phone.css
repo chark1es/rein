@@ -757,7 +757,7 @@
     fill: currentColor;
   }
   .q-ph-tools .q-send:disabled > svg {
-    opacity: 0.6;
+    opacity: var(--disabled-opacity);
   }
 }
 

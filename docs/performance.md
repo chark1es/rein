@@ -20,6 +20,8 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Sidebar rows | `apps/ui/src/components/inbox/ThreadRow.renders.dom.test.tsx` | Any thread row redraws for 20 tokens and 100 terminal chunks through the client or for another computer's stream, the sidebar redraws for that stream, or one thread's change or a selection change redraws a row it does not concern. |
 | Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream; a split resumed from its checkpoint differs from a full one, character by character; a delta re-reads lines it already read; or a run of 50,000 `]` takes 5 s to parse. |
 | Streaming reveal | `apps/ui/src/hooks/use-smooth-text.dom.test.tsx` | A streaming reply hands Markdown a new text more than 30 times a second on a 120 Hz display, or a big open block is typed out instead of shown as it arrives. |
+| Layout shifts | `apps/ui/src/styles/layoutShift.sweep.test.ts` | In Chromium with classic scrollbars, a button, tab, row or heading moves by itself while a main route loads at desktop or phone width; or the thread header moves through a commit or an approval, anything moves when the link drops and returns, a dialog's title moves as it fills in, or centred content moves when a scrollbar appears (ADR-299). Routes not there yet are listed in the test as `MAY_STILL_SHIFT`. |
+| First open of a screen | `apps/ui/src/components/shell/lazyPanes.dom.test.tsx` | A lazy screen is still on its skeleton 250 ms after it was asked for, with its code there after 20 ms. |
 | Thinking orbs | `apps/ui/src/components/agent/AgentGlyph.orbs.dom.test.tsx` | An orb repaints more than 24 times a second, orbs use more than one timer or any animation frame, or one keeps painting while the page is hidden or with reduced motion. |
 | Big code and text | `apps/ui/src/components/thread/Markdown.perf.dom.test.tsx`, `apps/ui/src/lib/theme/codeTheme.test.ts` | A code block past 1,500 lines or 200 KB is sent to Shiki, a long block is highlighted in one go or differently from one pass, or a huge or bracket-heavy streaming block is parsed as Markdown on every flush, or a finished one is not parsed. |
 | Changes tab and long diffs | `apps/ui/src/components/panel/usePanelChanges.diffs.test.ts`, `FileDiff.test.tsx`, `apps/ui/src/features/ide/DiffView.test.tsx`, `SearchPanel.dom.test.tsx` | A change of agent state requests a list or a diff or empties the ones shown, a burst of tool calls reads the list more than once in two seconds, a file that did not move is read again, a file mounts over 2,000 lines unasked, a letter typed in a review comment draws any line, an arrow key draws more than two, or a letter typed in the editor draws the search results again (ADR-294). |
@@ -159,6 +161,10 @@ otherwise load it lazily (see below).
   headerless pane, and the chrome rules read those. `styles/hasScope.test.ts` keeps root `:has()`
   out, and `styles/streamRestyle.sweep.test.ts` appends blocks to a reply in Chromium and fails if
   each restyles more than 5 elements.
+- **The page has its shape before its scripts.** `index.html` draws the sidebar, or the phone's tab
+  bar, from the stylesheet alone (`.q-boot`, which shares the real parts' rules), at the width and in
+  the theme this device last had (`public/theme-boot.js`). React's first render replaces it in place.
+  The desktop and phone apps load from the device and skip it.
 - **Large screens, dialogs and non-startup translations load on first use.** Everything not needed
   to paint the app shell and thread list is split out of the startup bundle
   (`components/shell/lazyPanes.tsx`, `components/shell/lazyDialogs.tsx`,
@@ -283,9 +289,13 @@ first paint stays fast across desktop, phone and `/app/`:
    string needed only after a click, prefer `await translateNamespace(...)` over making every open of
    the screen fetch a large catalogue. Tests preload a screen's namespaces from these lists, never
    from a hand-written superset.
-7. **A warmed lazy dialog opens at once.** Once a `lazyPane`'s code is in (an idle preload, a first
-   open or Retry), `current` renders it directly with no Suspense, so the first keystroke after the
-   shortcut reaches the field. The lazy modal wrappers keep the element that opened them for the
+7. **A lazy screen shows as soon as its code is there.** Draw it with `LoadedPane`, which loads from
+   state: a screen that suspends stays on its skeleton for at least 300 ms, because React holds a
+   Suspense fallback that long once it has shown (ADR-299). Code that is already in (an idle preload, a
+   first open or Retry) renders on the first frame, so the first keystroke after the shortcut reaches
+   the field. The right panel and the terminal are warmed at idle on the desktop, and the IDE and the
+   footer's pages when a pointer or the focus reaches their button (`warmOn`), never for someone who
+   saves data. The lazy modal wrappers keep the element that opened them for the
    modal's whole life and return focus to it after every close, through the pending frame, an error
    frame, Retry and the real dialog.
 8. **Defer post-paint background watchers.** Subscriptions that only react to daemon/relay events

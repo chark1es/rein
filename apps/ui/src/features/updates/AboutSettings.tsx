@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Switch } from "@/components/ui/switch";
 import { ManagedPolicyRows } from "@/features/managedPolicy/ManagedPolicyRows";
 import { formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
@@ -179,7 +180,10 @@ export function AboutSettings({ children }: { children?: ReactNode }) {
               disabled={!canCheck(update, pending)}
               onClick={() => void checkForAppUpdates()}
             >
-              {retryNotApplied ? t("common:tryAgain") : t("about.checkForUpdates")}
+              <SwapLabel
+                labels={[t("about.checkForUpdates"), t("common:tryAgain")]}
+                on={retryNotApplied}
+              />
             </button>
           )}
         </div>

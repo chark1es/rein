@@ -6,11 +6,12 @@ import {
   ChevronLeftIcon,
   CircleIcon,
   KeyRoundIcon,
-  LoaderIcon,
   MinusIcon,
 } from "lucide-react";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { BusyIcon } from "@/components/common/BusyIcon";
+import { SwapLabel } from "@/components/common/SwapLabel";
 
 import { SuggestInput } from "@/components/ui/autocomplete";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -200,10 +201,7 @@ function HostKeyCard({
             {t("hostKey.cancel")}
           </button>
           <button type="button" className="q-btn primary" onClick={onTrust} disabled={busy}>
-            {busy ? (
-              <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-            ) : null}
-            {busy ? t("hostKey.trusting") : t("hostKey.trust")}
+            <SwapLabel labels={[t("hostKey.trust"), t("hostKey.trusting")]} on={busy} />
           </button>
         </div>
       </div>
@@ -352,7 +350,7 @@ function Stages({
               {state === "done" ? (
                 <CheckIcon className="q-icon s14" strokeWidth={2} />
               ) : state === "current" ? (
-                <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} />
+                <BusyIcon />
               ) : state === "failed" ? (
                 <AlertCircleIcon className="q-icon s14" strokeWidth={1.5} />
               ) : state === "skipped" ? (
@@ -686,13 +684,11 @@ export function AddSshPage() {
                   disabled={!ready}
                   onClick={() => start("test")}
                 >
-                  {phase.kind === "testing" ? (
-                    <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                  ) : null}
-                  {phase.kind === "testing" ? t("testing") : t("test")}
+                  {phase.kind === "testing" ? <BusyIcon /> : null}
+                  <SwapLabel labels={[t("test"), t("testing")]} on={phase.kind === "testing"} />
                 </button>
                 <button type="submit" className="q-btn primary" disabled={!ready}>
-                  {phase.kind === "adding" ? t("adding") : t("add")}
+                  <SwapLabel labels={[t("add"), t("adding")]} on={phase.kind === "adding"} />
                 </button>
               </div>
             )}

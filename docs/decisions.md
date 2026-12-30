@@ -4056,6 +4056,9 @@ commits…", "Checking providers…"). The owner asked for skeletons and a clean
   in the hosts menu), and the reasons in a disabled button's tooltip ("Detecting
   harnesses…", "Reading git status…"), which explain the button rather than stand in for
   content.
+- **A settings group whose rows are known waits as itself** (ADR-299): its real words from the start, and
+  only the values cleared, since bars of a guessed height moved what stood under them. The rest of this
+  record holds for it: `aria-busy`, no loading sentence, and the same hidden status beside it.
 - **A placeholder only stands in for what is not known yet.** A value already chosen or a list
   already on screen stays visible, disabled while it refreshes (the IDE's base-branch and
   commit chips keep their choice through a reload; a chosen commit with no list is named by
@@ -22139,3 +22142,72 @@ list.
 
 A turn is still one row, so a turn with hundreds of replies mounts all of them. Splitting it needs a
 profile first: saved places, Find, the timeline and the turn shortcuts all count rows as turns.
+
+## ADR-299: Nothing on screen moves by itself
+
+**Status:** accepted. Extends ADR-072, ADR-102, ADR-114 and ADR-131, and replaces where ADR-092's desktop
+banner is drawn.
+
+### Context
+
+The interface already had the rule that something arriving late must not move what is there. It was
+kept case by case, and the same few shapes kept breaking it: a notice in the page's flow, a label that
+changes its button's width, a dialog growing from its middle, a scrollbar taking its room from centred
+text, a settings group drawn only once its computer had answered. Each moves something a person is
+about to press.
+
+### Decision
+
+- **What arrives by itself floats or takes room nobody reads.** The desktop connection notice and a
+  shared tool's approval join the new-device card in `.q-notice-float`. The thread's two warnings sit
+  over the composer, and the sidebar's under its list. The demo banner stays in the flow: it is there
+  from the start and never leaves. An outage can last and a card covers what is under it, so the
+  connection's card can be put away until the next problem.
+- **One component per recurring shape,** each with a source test that keeps new exceptions out and a list of
+  the files still to do: `SwapLabel` for words that change, `EmptyState` for an empty or failed place,
+  `BusyIcon` for work, `Tip` for what a button says about itself. `SwapLabel` draws the labels it is not
+  showing from an attribute, so the page's text, a screen reader and a test see one label.
+- **Scrollbar room is reserved, then given back.** `scrollbar-gutter` keeps it on both sides of centred
+  content. A stylesheet cannot tell how wide that is, or whether bars overlay, so a hidden scroller
+  measures it into `--scrollbar`, and the column's own gutters shrink by as much. Without that the stream
+  would no longer line up with the composer in a narrow window.
+- **A dialog is held by its top edge,** at the command palette's place. `AlertDialog` stays centred.
+- **A settings page waits as itself.** A generic skeleton is never quite the height of what it stands for.
+  So rows every computer has are drawn with a new computer's values and held (`HeldGroup`): words clear,
+  controls as bars, out of reach of the pointer, the keyboard and a screen reader. A sentence that changes
+  takes the room of its longest form (`SwapText`), also while it is unknown which form is true, so the
+  room is right in every language, at every width and with a larger font. What only some computers have stands last, or is there
+  from the start and off. A read that failed says so with another try; it never leaves a skeleton up.
+- **A lazy screen loads from state, not by suspending.** React keeps a Suspense fallback on screen for at
+  least 300 ms, so a screen whose code came at once still stood on its skeleton.
+- **One watcher keeps the keyboard's place** (`keepFocus`) instead of over 300 call sites. It acts only on a
+  loss it saw, and any focus or press by the person ends it. It puts the focus on the place the control was
+  in (`focusPlace`), which Enter and Space do nothing to and Tab goes on from. A field or a switch that was
+  only busy gets the focus back, once Enter and Space are each released.
+- **rein never puts the focus on a button that answers for the person.** An element can be drawn again for the
+  next request in a queue, so a focus given back to Approve can approve something never read. The watcher
+  therefore gives nothing back to any button, instead of keeping a list of dangerous ones, which would
+  miss one. A request's card is keyed by the request, a confirmation whose question changes moves the
+  focus to Cancel, and a dialog or a phone sheet opens on Cancel, a field or itself, never on an answer.
+- **A shared tool's approval can be put away unanswered.** It covers the page and hides a native browser page
+  under it, and offline nobody can answer it. It leaves by itself when it runs out. Put away, it waits as
+  one line above the sidebar's footer and still counts as needing the person.
+- **The sweep that proves it** walks the main routes in Chromium with every answer delayed. Routes that may
+  still shift are named in the test, printed and not failed.
+
+### Alternatives
+
+- **Animating the movement.** A slide takes longer than a jump and still carries a button away from the
+  pointer.
+- **Fixed widths for buttons.** Right in one language and wrong in the next.
+- **Giving Save the focus back when it works again,** as the watcher first did. It saves one Tab, and nothing tells
+  a Save from an Approve reused for another request.
+- **`aria-disabled` everywhere instead of a watcher.** It is the better way for new code, but it does not help
+  a control that goes away with its form.
+
+### Consequences
+
+Buttons and the header's state are a little wider at rest than the words they show, most of all where a
+translation is long. A floating card covers part of the page until it is answered or dismissed. On a
+system with classic scrollbars, centred pages lose a bar's width on both sides. WebKit reports no layout
+shifts, so macOS and iOS are covered only by what they share with Chromium.

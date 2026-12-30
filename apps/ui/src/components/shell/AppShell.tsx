@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { EmptyState } from "@/components/common/EmptyState";
 import { NoComputer } from "@/components/inbox/NoComputer";
 import { PhoneInbox } from "@/components/inbox/PhoneInbox";
 import { RegionBoundary } from "@/components/shell/ErrorBoundaries";
@@ -36,11 +37,13 @@ import {
   preloadPanes,
   RightPanel,
   SettingsPage,
+  savesData,
   ThreadExtrasDialogs,
   ThreadPane,
   UsagePage,
   WelcomePage,
 } from "@/components/shell/lazyPanes";
+import { McpApprovalAnnouncer, McpApprovalsAway } from "@/components/shell/McpApprovalNotice";
 import { OfflineBanner } from "@/components/shell/OfflineBanner";
 import { PhoneConnectionStatus } from "@/components/shell/PhoneConnectionStatus";
 import { PhoneNav } from "@/components/shell/PhoneNav";
@@ -68,6 +71,7 @@ import { ensureWorkflowEvents } from "@/features/workflows/store";
 import { WslFallbackNotice } from "@/features/wsl/WslFallbackNotice";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
+import { keepFocus } from "@/lib/focus";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
@@ -127,15 +131,16 @@ function PhoneIdeNotice() {
   const { t } = useTranslation("shell");
   return (
     <main className="q-main" aria-label="IDE">
-      <div className="q-center-empty">
-        <div className="q-empty" style={{ width: 340, padding: 0 }}>
-          <h3 style={{ fontSize: 16, lineHeight: "24px" }}>{t("phoneIde.title")}</h3>
-          <p className="m-0">{t("phoneIde.body")}</p>
+      <EmptyState
+        fill
+        title={t("phoneIde.title")}
+        description={t("phoneIde.body")}
+        action={
           <button type="button" className="q-btn secondary" onClick={() => goUp({ kind: "inbox" })}>
             {t("phoneIde.back")}
           </button>
-        </div>
-      </div>
+        }
+      />
     </main>
   );
 }
@@ -204,12 +209,15 @@ export function AppShell() {
   useUnreadTabTitle();
   // A fresh desktop install opens the Welcome page once (ADR-116).
   useFirstRunWelcome();
+  // A button that goes busy or away never drops the keyboard's place (ADR-299).
+  useEffect(() => keepFocus(), []);
   return (
     <>
       <ShellLayout />
       <AddProjectRegion />
       <PromptLinkReview />
       <QuitQuestion />
+      <McpApprovalAnnouncer />
       <Toaster />
     </>
   );
@@ -271,13 +279,32 @@ function ShellLayout() {
       preloadDialogs.newThread();
       preloadDialogs.addProject();
       preloadDialogs.phonePanel();
+      // The code font too: arriving on the first screen that shows a path, it
+      // would redraw words already being read at another width (ADR-299).
+      void document.fonts?.load('12px "Geist Mono Variable"').catch(() => undefined);
+    };
+    // Then the two panels one key away on the desktop: larger, so they wait for
+    // a second quiet moment, and a phone or a data saver loads them on demand.
+    const warmPanels = () => {
+      void preloadPanes.rightPanel().catch(() => undefined);
+      void preloadPanes.terminal().catch(() => undefined);
     };
     const idle = window.requestIdleCallback;
+    const panels = !isPhone && !savesData();
     if (typeof idle === "function") {
-      const handle = idle(warm, { timeout: 2_000 });
+      let handle = idle(
+        () => {
+          warm();
+          if (panels) handle = idle(warmPanels, { timeout: 5_000 });
+        },
+        { timeout: 2_000 },
+      );
       return () => window.cancelIdleCallback?.(handle);
     }
-    const timer = window.setTimeout(warm, 800);
+    let timer = window.setTimeout(() => {
+      warm();
+      if (panels) timer = window.setTimeout(warmPanels, 1_500);
+    }, 800);
     return () => window.clearTimeout(timer);
   }, [isPhone]);
   const isThread = route.kind === "thread";
@@ -366,7 +393,6 @@ function ShellLayout() {
         {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
           setRestartConfirming(false),
         )}
-        {guard("mcp-approval", routeKey, <McpApprovalCard />)}
         <div className="q-ph-content relative flex min-h-0 flex-1 flex-col">
           <div className="q-ph-indicators">
             {guard("devices", routeKey, <NewDeviceNotice phone />)}
@@ -382,6 +408,8 @@ function ShellLayout() {
             "notices",
             routeKey,
             <div className="q-notice-float">
+              {guard("mcp-approval", routeKey, <McpApprovalCard />)}
+              <McpApprovalsAway className="q-notice-card" />
               <WslFallbackNotice />
             </div>,
           )}
@@ -495,14 +523,12 @@ function ShellLayout() {
           routeKey,
           <>
             <DemoBanner />
-            <OfflineBanner beside={surface ? "surface" : "threads"} />
             {noComputer ? null : <DesktopReconnectToast threadsOnScreen={!surface} />}
           </>,
         )}
         {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
           setRestartConfirming(false),
         )}
-        {guard("mcp-approval", routeKey, <McpApprovalCard />)}
         <ShellSplit
           side="end"
           pane={
@@ -521,7 +547,15 @@ function ShellLayout() {
           <div className="flex min-h-0 min-w-0 flex-1">
             {dedicated ? null : guard("sidebar-rail", "", <SidebarRail />)}
             <div className="q-pane-host">
-              {guard("notices", routeKey, <NoticeFloat />)}
+              {guard(
+                "notices",
+                routeKey,
+                <NoticeFloat
+                  routeKey={routeKey}
+                  beside={surface ? "surface" : "threads"}
+                  sidebar={!dedicated}
+                />,
+              )}
               <RegionBoundary region="main" resetKey={routeKey} className="q-main">
                 {main}
               </RegionBoundary>
@@ -540,14 +574,28 @@ function ShellLayout() {
 }
 
 /**
- * The new-device and WSL notices: a card floating over the top of the
- * screen, under its header row, so a device signing in never pushes the
- * screen down. First in the pane so its buttons come before the content in
- * the tab order.
+ * What arrives by itself (ADR-299): a shared tool's approval, the connection,
+ * a new device and the WSL notice. Cards floating over the top of the
+ * screen, under its header row, so none of them pushes the screen down. First
+ * in the pane so their buttons come before the content in the tab order. Each
+ * card is a direct child: the native browser page hides under the ones that
+ * meet it (`noticeOverPage`).
  */
-function NoticeFloat() {
+function NoticeFloat({
+  routeKey,
+  beside,
+  sidebar,
+}: {
+  routeKey: string;
+  beside: "surface" | "threads";
+  /** The window has a sidebar, open or not: requests put away are listed there. */
+  sidebar: boolean;
+}) {
   return (
     <div className="q-notice-float">
+      {guard("mcp-approval", routeKey, <McpApprovalCard />)}
+      {sidebar ? null : <McpApprovalsAway className="q-notice-card" />}
+      {guard("connection", routeKey, <OfflineBanner beside={beside} />)}
       <NewDeviceNotice />
       <WslFallbackNotice />
     </div>

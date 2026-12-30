@@ -121,6 +121,40 @@ function LoadingState({
   );
 }
 
+/**
+ * For a settings group drawn with stand-in values while the real ones are read:
+ * spread on the group. Its headings, words and rows are the real ones, so it has
+ * its final size from the start, which bars of a guessed height never have. A
+ * control shows its shape and not the value, and nothing in it can be used
+ * (`[data-held]`, settings.css). Pass what is true of a new computer, since that is
+ * what most answers say, and never let it go on after a read that failed.
+ */
+function heldProps(waiting: boolean) {
+  // Hidden as well as inert: a stand-in is never read out as the setting.
+  return waiting
+    ? { "data-held": "", "aria-busy": true as const, "aria-hidden": true as const, inert: true }
+    : {};
+}
+
+/**
+ * A settings group (`.q-group`) that stands in its final shape while `waiting`
+ * (`heldProps`). The name of what is read is said beside it, since nothing inside
+ * an inert part is.
+ */
+function HeldGroup({
+  waiting,
+  label,
+  className,
+  ...props
+}: React.ComponentProps<"div"> & { waiting: boolean; label: string }) {
+  return (
+    <>
+      {waiting ? <LoadingAnnouncement label={label} /> : null}
+      <div className={cn("q-group", className)} {...heldProps(waiting)} {...props} />
+    </>
+  );
+}
+
 /** A few lines of body text. */
 function SkeletonText({ lines = 2, className }: { lines?: number; className?: string }) {
   return (
@@ -194,6 +228,8 @@ function SwitchSkeleton({ label }: { label: string }) {
 }
 
 export {
+  HeldGroup,
+  heldProps,
   LoadingAnnouncement,
   LoadingState,
   Skeleton,

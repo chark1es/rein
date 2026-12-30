@@ -4,7 +4,6 @@ import {
   type ErrorInfo,
   Fragment,
   type ReactNode,
-  Suspense,
   useEffect,
   useState,
 } from "react";
@@ -13,6 +12,7 @@ import { useTranslation } from "react-i18next";
 import {
   DialogArriving,
   type LazyPane,
+  LoadedPane,
   lazyPane,
   PaneLoadBoundary,
   returnFocusIfLost,
@@ -20,7 +20,7 @@ import {
 } from "@/components/shell/lazyPanes";
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
 import { closeGuestShare, useGuest } from "@/features/guest/guestStore";
-import { pendingMcpApprovals, useMcp } from "@/features/mcp/inventory";
+import { foldMcpApproval, useMcpApprovalCards } from "@/features/mcp/approvals";
 import {
   closePromptLink,
   usePromptLinkOffer,
@@ -252,8 +252,10 @@ export function LazyModalOverlay<P extends object>({
       }
     >
       {(attempt) => (
-        <Suspense
+        <LoadedPane
           key={attempt}
+          pane={pane}
+          props={props}
           fallback={
             open ? (
               <PendingModalFrame title={heading} onClose={onClose} opener={opener}>
@@ -261,9 +263,7 @@ export function LazyModalOverlay<P extends object>({
               </PendingModalFrame>
             ) : null
           }
-        >
-          <pane.current {...props} />
-        </Suspense>
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -319,16 +319,16 @@ export function LazyTransientOverlay<P extends object>({
       )}
     >
       {(attempt) => (
-        <Suspense
+        <LoadedPane
           key={attempt}
+          pane={pane}
+          props={props}
           fallback={
             <PendingModalFrame title={heading} onClose={onClose} opener={opener}>
               <DialogArriving />
             </PendingModalFrame>
           }
-        >
-          <pane.current {...props} />
-        </Suspense>
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -516,26 +516,31 @@ function HarnessSwitchFor({ thread }: { thread: ThreadSummary }) {
 }
 
 export function McpApprovalCard() {
-  const { t } = useTranslation("common");
-  const approvals = useMcp((state) => state.approvals);
-  if (pendingMcpApprovals(approvals).length === 0) return null;
+  const { t } = useTranslation(["common", "shell"]);
+  const { shown } = useMcpApprovalCards();
+  if (shown.length === 0) return null;
   return (
     <PaneLoadBoundary
       retry={mcpApprovalCard.retry}
       failed={(retry, retrying) => (
         <section className="q-ask q-ask-app" role="alert">
           <span className="text-xs text-muted-foreground">{t("paneLoadFailed.title")}</span>
+          <button
+            type="button"
+            className="q-btn ghost sm"
+            onClick={() => {
+              for (const approval of shown) foldMcpApproval(approval.approval_id);
+            }}
+          >
+            {t("shell:mcp.later")}
+          </button>
           <button type="button" className="q-btn primary sm" onClick={retry} disabled={retrying}>
             {t("retry")}
           </button>
         </section>
       )}
     >
-      {(attempt) => (
-        <Suspense key={attempt} fallback={null}>
-          <mcpApprovalCard.current />
-        </Suspense>
-      )}
+      {(attempt) => <LoadedPane key={attempt} pane={mcpApprovalCard} props={{}} fallback={null} />}
     </PaneLoadBoundary>
   );
 }

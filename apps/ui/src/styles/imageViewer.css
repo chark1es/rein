@@ -61,7 +61,7 @@
   transition: background-color var(--duration-micro) var(--ease-enter);
 }
 .q-viewer-btn:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
 }
 .q-viewer-btn:focus-visible {
   outline: 2px solid var(--viewer-fg);
