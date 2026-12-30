@@ -9594,6 +9594,39 @@ impl ThreadManager {
             .then_some(paths)
     }
 
+    pub(crate) fn protected_snapshot_ids(&self) -> Vec<ThreadId> {
+        self.inner
+            .quarantined
+            .get()
+            .into_iter()
+            .flat_map(|held| held.keys().cloned())
+            .collect()
+    }
+
+    async fn check_restore_overlap(&self, workspace: &Path) -> Result<(), ManagerError> {
+        let paths = self.recovery_paths();
+        if paths.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(());
+        }
+        let workspace = workspace.to_owned();
+        if tokio::task::spawn_blocking(move || {
+            paths.is_none_or(|paths| {
+                paths
+                    .iter()
+                    .any(|path| crate::rewind::paths_overlap(&workspace, Path::new(path)))
+            })
+        })
+        .await
+        .unwrap_or(true)
+        {
+            return Err(ManagerError::Refused {
+                message: "Restoring files could erase work owned by an unreadable thread.".into(),
+                hint: Some("Recover the damaged thread before restoring this checkout.".into()),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) async fn protected_workspaces(&self) -> Option<Vec<String>> {
         let mut paths = self.recovery_paths()?;
         paths.extend(self.workspace_paths().await);
@@ -12335,6 +12368,7 @@ impl ThreadManager {
             // in the short window before the scan is refused even when the
             // scan then refuses this rewind too.
             reservation = Some(self.inner.reserve_restore(&workspace));
+            self.check_restore_overlap(&workspace).await?;
             let pause = self
                 .inner
                 .rewind_scan_pause
@@ -33233,6 +33267,15 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         assert!(manager.recovery_holds_folder(held_folder.path()).await);
         assert!(manager.folder_in_use(held_folder.path()).await);
+        for path in [
+            held_folder.path().join("nested"),
+            held_folder.path().parent().unwrap().to_owned(),
+        ] {
+            assert!(matches!(
+                manager.check_restore_overlap(&path).await,
+                Err(ManagerError::Refused { .. })
+            ));
+        }
         assert!(
             manager.protected_workspaces().await.is_none(),
             "a damaged project must defer rollbacks"

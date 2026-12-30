@@ -271,6 +271,15 @@ impl SnapshotStore {
     /// blobs are considered; attachments share the `blobs` folder under a
     /// different file name and are never touched.
     pub fn prune(&self, now: SystemTime, retention: Retention) -> PruneReport {
+        self.prune_except(now, retention, &HashSet::new())
+    }
+
+    fn prune_except(
+        &self,
+        now: SystemTime,
+        retention: Retention,
+        protected: &HashSet<String>,
+    ) -> PruneReport {
         let mut report = PruneReport::default();
         let journals = fs::read_dir(self.restores_dir())
             .map(|entries| entries.flatten().next().is_some())
@@ -291,6 +300,7 @@ impl SnapshotStore {
         let mut released: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
         for thread in threads.flatten() {
             let thread_dir = thread.path();
+            let held = protected.contains(thread.file_name().to_string_lossy().as_ref());
             let Ok(turns) = fs::read_dir(&thread_dir) else {
                 continue;
             };
@@ -333,7 +343,7 @@ impl SnapshotStore {
                 if !empty {
                     slots += 1;
                 }
-                if index < retention.turns_per_thread && captured >= cutoff {
+                if held || (index < retention.turns_per_thread && captured >= cutoff) {
                     if let Some(manifest) = manifest {
                         referenced
                             .extend(manifest.files.into_values().filter_map(|entry| entry.blob));
@@ -382,7 +392,7 @@ impl SnapshotStore {
             if let Some(refs) = released.get(&git_dir) {
                 report.refs += self.release_refs(&git_dir, refs);
             }
-            report.refs += self.prune_refs(&git_dir);
+            report.refs += self.prune_refs(&git_dir, protected);
         }
         report
     }
@@ -433,7 +443,7 @@ impl SnapshotStore {
     ///
     /// A manifest is written before its ref, so a capture in progress is never
     /// mistaken for a stray one.
-    fn prune_refs(&self, git_dir: &Path) -> usize {
+    fn prune_refs(&self, git_dir: &Path, protected: &HashSet<String>) -> usize {
         if !git_dir.is_dir() {
             return 0;
         }
@@ -446,6 +456,12 @@ impl SnapshotStore {
         };
         let stray: Vec<(String, String)> = refs
             .into_iter()
+            .filter(|(name, _)| {
+                !name
+                    .strip_prefix(&self.refs_prefix())
+                    .and_then(|rest| rest.split_once('/'))
+                    .is_some_and(|(thread, _)| protected.contains(thread))
+            })
             .filter(|(name, object)| !self.stands_behind(name, object))
             .collect();
         if stray.is_empty() {
@@ -1580,7 +1596,14 @@ const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 
 
 /// Prunes the store a few minutes after start and once a day after that, off
 /// the async workers.
-pub fn spawn_pruner(store: Arc<SnapshotStore>) -> tokio::task::JoinHandle<()> {
+pub fn spawn_pruner(
+    store: Arc<SnapshotStore>,
+    protected: Vec<ThreadId>,
+) -> tokio::task::JoinHandle<()> {
+    let protected: HashSet<_> = protected
+        .into_iter()
+        .filter_map(|id| safe_component(id.as_str()).ok())
+        .collect();
     tokio::spawn(async move {
         let mut ticker =
             tokio::time::interval_at(tokio::time::Instant::now() + PRUNE_DELAY, PRUNE_INTERVAL);
@@ -1588,8 +1611,9 @@ pub fn spawn_pruner(store: Arc<SnapshotStore>) -> tokio::task::JoinHandle<()> {
         loop {
             ticker.tick().await;
             let store = Arc::clone(&store);
+            let protected = protected.clone();
             match tokio::task::spawn_blocking(move || {
-                store.prune(SystemTime::now(), Retention::default())
+                store.prune_except(SystemTime::now(), Retention::default(), &protected)
             })
             .await
             {
@@ -1736,6 +1760,15 @@ mod tests {
             max_age: MAX_SNAPSHOT_AGE,
             blob_grace: std::time::Duration::ZERO,
         };
+        assert_eq!(
+            store.prune_except(
+                SystemTime::now(),
+                retention,
+                &HashSet::from(["th_1".to_owned()])
+            ),
+            PruneReport::default()
+        );
+        assert_eq!(blob_files(), 7);
         let report = store.prune(SystemTime::now(), retention);
         assert_eq!(
             report,
