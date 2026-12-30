@@ -293,6 +293,9 @@ function keepEdit(
   return edit;
 }
 
+/** Whether an edit was undone to what it began from. It is stored for the other windows on it. */
+const isUndone = (edit: QueuedEdit) => isSaidBy(edit, undefined);
+
 /** Whether a message that still waits certainly says all of an edit. */
 const isSaidInQueue = (edit: QueuedEdit, message: QueuedMessage) =>
   isSaidBy({ ...edit, originalText: message.text }, undefined);
@@ -1043,14 +1046,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       } else {
         const { messageId } = editing;
         const place = [summary.host, summary.thread_id, messageId];
-        // The words from before are a change as well once a Save may have replaced them.
-        const sent = ownEdit.current?.sent;
-        if (value !== editing.originalText || sent) {
-          ownEdit.current = keepEdit(place, messageId, editing, value, sent);
-        } else {
-          ownEdit.current = null;
-          queuedEdits.write(place, null);
-        }
+        // Also the words from before: removed, it would close in every other window.
+        ownEdit.current = keepEdit(place, messageId, editing, value, ownEdit.current?.sent);
       }
     },
     [summary.host, summary.thread_id, editing, showText],
@@ -1434,11 +1431,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       const saving = editSaveOf(trayKey);
       if (left && saving?.messageId === left.messageId && saving.text === left.text) {
         saving.displaced = true;
-      } else if (left && !(row && isSaidInQueue(left, row))) keepEditAside(left.text);
+      } else if (left && !isUndone(left) && !(row && isSaidInQueue(left, row))) {
+        keepEditAside(left.text);
+      }
       queuedEdits.write([...place, editing.messageId], null);
     }
-    const own = queuedEdits.read([...place, message.message_id]);
-    ownEdit.current = own;
+    const kept = queuedEdits.read([...place, message.message_id]);
+    ownEdit.current = kept;
+    const own = kept && !isUndone(kept) ? kept : null;
     const shown = own?.text ?? message.text;
     // A second Edit while one is open only points the edit at the other
     // message: the thread's draft is in storage, so nothing is displaced.
@@ -1703,7 +1703,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const kept = queuedEdits.list([summary.host, summary.thread_id]).map(({ value }) => value);
     const rowOf = ({ messageId }: QueuedEdit) =>
       queueRows.find((item) => item.message_id === messageId);
-    const left = kept.filter(rowOf).at(-1);
+    const left = kept.filter((edit) => rowOf(edit) && !isUndone(edit)).at(-1);
     const row = left && rowOf(left);
     // It may wait past the rows loaded so far.
     if (kept.length > 0 && !row && queueRows.length < summary.queued_count) return;

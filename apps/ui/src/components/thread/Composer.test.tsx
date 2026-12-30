@@ -4200,6 +4200,20 @@ describe("follow-up behaviour and queued messages", () => {
       expect(stashed()).toEqual([]);
     });
 
+    it("is not closed there by an undo here, which leaves nothing to open again", () => {
+      const view = render(showQueued({}, two()));
+      editNewest("typed here");
+      fireEvent.change(textarea(), { target: { value: "second queued" } });
+      expect(queuedEdits.read(place)?.text).toBe("second queued");
+      view.unmount();
+      render(showQueued({}, two()));
+      expect(textarea().value).toBe("");
+      edit("qm_two", "second, changed since");
+      expect(textarea().value).toBe("second, changed since");
+      edit("qm_one", "first queued");
+      expect(stashed()).toEqual([]);
+    });
+
     it("leaves a prompt recalled here in the box when it is closed there", () => {
       writeThreadDraft(HOST, THREAD, "");
       mock.state.logs[THREAD] = log(["earlier prompt"]);
