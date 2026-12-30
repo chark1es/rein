@@ -35,6 +35,8 @@ use crate::threads::SystemClock;
 #[derive(Default)]
 struct FakeAgents {
     threads: Mutex<HashSet<ThreadId>>,
+    unreadable: std::sync::atomic::AtomicBool,
+    checked: Notify,
     prompts: Mutex<Vec<(ThreadId, String)>>,
     hold: std::sync::atomic::AtomicBool,
     release: Notify,
@@ -56,14 +58,18 @@ struct FakeAgents {
 
 #[async_trait]
 impl AgentHost for FakeAgents {
-    async fn exists(&self, work: &AgentWork) -> bool {
-        match work.first_message_id() {
+    async fn exists(&self, work: &AgentWork) -> Result<bool, String> {
+        self.checked.notify_one();
+        if self.unreadable.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("repair".into());
+        }
+        Ok(match work.first_message_id() {
             Some(first) => {
                 let messages = self.messages.lock().unwrap();
                 messages.iter().any(|(id, _)| *id == first)
             }
             None => self.threads.lock().unwrap().contains(&work.thread_id),
-        }
+        })
     }
 
     async fn stop(&self, work: &AgentWork) -> Result<(), String> {
@@ -978,6 +984,52 @@ async fn a_workflow_without_a_webhook_has_no_path() {
         h.service.webhook_path("w").await,
         Err(WorkflowError::Invalid(message)) if message.contains("webhook = true")
     ));
+}
+
+#[tokio::test]
+async fn unreadable_work_is_neither_relaunched_nor_forgotten_on_cancel() {
+    let h = Harness::new().await;
+    h.write("gate", &agent_workflow(&h, 1)).await;
+    h.agents
+        .hold
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let run = h.start("gate", &[]).await;
+    h.until(&run, "first launch", |_| {
+        !h.agents.prompts.lock().unwrap().is_empty()
+    })
+    .await;
+    h.agents
+        .unreadable
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.agents.threads.lock().unwrap().clear();
+    let resumed = h.service.restarted_for_tests(h.dir.path()).await;
+    resumed.start();
+    tokio::time::timeout(Duration::from_secs(5), h.agents.checked.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while super::lock(&resumed.inner.drivers).contains_key(&run) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(h.agents.prompts.lock().unwrap().len(), 1);
+    resumed.cancel(&run).await.unwrap();
+    let cancelled = resumed.restarted_for_tests(h.dir.path()).await;
+    cancelled.arm_pending_stops().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while super::lock(&cancelled.inner.drivers).contains_key(&run) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        cancelled.inner.store.pending_stops().await.unwrap().len(),
+        1
+    );
+    assert!(h.agents.stopped.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

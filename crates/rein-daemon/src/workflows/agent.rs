@@ -78,8 +78,9 @@ pub trait AgentHost: Send + Sync {
         Ok(AgentWork::new(continues, step.mode, step.follow))
     }
     /// Whether the work was started: its thread exists, or its message
-    /// reached the thread it continues.
-    async fn exists(&self, work: &AgentWork) -> bool;
+    /// reached the thread it continues. An error leaves the checkpoint and
+    /// any pending stop in place until the work can be read again.
+    async fn exists(&self, work: &AgentWork) -> Result<bool, String>;
     /// Starts the work with the step's prompt: creates the thread, or sends
     /// the prompt to the one it continues.
     async fn start(&self, work: &AgentWork, step: &AgentStep, prompt: String)
@@ -714,17 +715,24 @@ impl AgentHost for ManagerAgentHost {
         Ok(work)
     }
 
-    async fn exists(&self, work: &AgentWork) -> bool {
+    async fn exists(&self, work: &AgentWork) -> Result<bool, String> {
         if work.computer.is_some() {
-            return self.remote.exists(work).await;
+            return Ok(self.remote.exists(work).await);
+        }
+        if self.manager.quarantined(&work.thread_id) {
+            return Err(format!("Thread {} needs repair", work.thread_id));
         }
         match work.first_message_id() {
             Some(message_id) if work.continues => self
                 .manager
                 .workflow_message(&work.thread_id, &message_id)
                 .await
-                .is_ok_and(|at| at != WorkflowMessage::Unsent),
-            _ => self.manager.thread_meta(&work.thread_id).await.is_some(),
+                .map(|at| at != WorkflowMessage::Unsent)
+                .or_else(|error| match error {
+                    crate::threads::ManagerError::NotFound(_) => Ok(false),
+                    _ => Err(error.to_string()),
+                }),
+            _ => Ok(self.manager.thread_meta(&work.thread_id).await.is_some()),
         }
     }
 
