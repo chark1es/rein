@@ -643,6 +643,10 @@ pub struct RestartRecord {
     /// Whose work a continuation of the last start still is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authority: Option<TurnAuthority>,
+    /// A recovered queue row owns delivery of this turn. Even a restart
+    /// during recovery must never offer its pending transcript item too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_to_queue: Option<rein_protocol::TurnId>,
     /// Stop keeps the queue paused across daemon restarts (ADR-182), and so
     /// does a second turn in a row that failed without working (ADR-251).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

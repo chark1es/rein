@@ -2959,6 +2959,16 @@ fn restart_mark(
     if record.meta.parent_thread_id.is_none() && record.meta.subagent_id.is_some() {
         return None;
     }
+    if record.meta.restart.returned_to_queue.as_ref() == Some(turn_id)
+        || record.meta.claimed.iter().any(|claim| {
+            claim.promoted
+                && claim.from_queue
+                && &claim.turn_id == turn_id
+                && claim.state != QueuedClaimState::Delivered
+        })
+    {
+        return None;
+    }
     // A continuation that is itself cut short is the same work, one restart
     // further along.
     let chain = match record.meta.restart.continued.as_ref() {
@@ -5835,6 +5845,7 @@ impl ThreadRecord {
         // waiting: it is cleared in the append that records this one, so no
         // continuation can follow it (ADR-117).
         self.meta.restart.interrupted = None;
+        self.meta.restart.returned_to_queue = None;
         if self.meta.queued.is_empty() && self.meta.claimed.iter().all(|claim| claim.promoted) {
             self.meta.restart.queue_held = false;
         }
@@ -6546,6 +6557,21 @@ impl ThreadRecord {
         true
     }
 
+    /// Persist alongside the recovered row, including if recovery dies
+    /// before HostLost. Its pending item still stays out of future handoffs.
+    fn queue_owns_prompt(&mut self, turn: &TurnId) {
+        self.meta.restart.returned_to_queue = Some(turn.clone());
+        if self
+            .meta
+            .restart
+            .interrupted
+            .as_ref()
+            .is_some_and(|mark| &mark.turn_id == turn)
+        {
+            self.meta.restart.interrupted = None;
+        }
+    }
+
     /// Puts every claim whose delivery is known not to have happened back in
     /// the queue, and keeps the ones that may have happened as visible rows.
     ///
@@ -6609,6 +6635,7 @@ impl ThreadRecord {
                     continue;
                 }
                 if claim.state == QueuedClaimState::Sending {
+                    self.queue_owns_prompt(&claim.turn_id);
                     if is_goal_control(&claim.message) {
                         self.restore_goal_control(claim.message, false);
                     } else {
@@ -6637,6 +6664,12 @@ impl ThreadRecord {
                     restored = true;
                 }
                 continue;
+            }
+            if claim.promoted
+                && claim.state != QueuedClaimState::Delivered
+                && (claim.from_queue || claim.state == QueuedClaimState::Sending)
+            {
+                self.queue_owns_prompt(&claim.turn_id);
             }
             let index = (claim.index as usize).min(self.meta.queued.len());
             match claim.state {
@@ -23313,6 +23346,10 @@ impl Inner {
                     });
                 let hint = if mark.is_some() {
                     "Continue picks up where it left off"
+                } else if interrupted.is_some()
+                    && record.meta.restart.returned_to_queue == interrupted
+                {
+                    "Check the recovered message in the queue"
                 } else {
                     "Send the message again to resume the work"
                 };
@@ -59110,6 +59147,13 @@ mod tests {
             [("never written", true)],
             "the crash lost the only copy of the promoted message"
         );
+        assert!(
+            restarted
+                .restart_continuation(&created.thread_id)
+                .await
+                .is_none()
+        );
+        assert_eq!(restarted.continue_restarted_threads().await, 0);
         assert_eq!(
             restarted_sends.get(),
             0,

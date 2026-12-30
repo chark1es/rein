@@ -912,6 +912,10 @@ async fn a_queued_message_no_agent_was_given_waits_again_after_a_stop() {
         .collect();
     assert_eq!(waiting, [("then the printer", false)]);
     assert!(meta.claimed.is_empty());
+    assert!(
+        meta.restart.interrupted.is_none(),
+        "only the queue owns the promoted item"
+    );
     drop(gate);
 }
 
