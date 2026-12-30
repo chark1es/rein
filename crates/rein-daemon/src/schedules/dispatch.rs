@@ -168,14 +168,16 @@ pub(super) async fn recover(
     };
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut rows = HashMap::new();
-    for row in sqlx::query(
+    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
         "SELECT task_id, launch, launch_state, launch_json, launch_receipt, previous_thread_id,
-        next_run_at, tuning_json
-        FROM daemon_schedules",
-    )
-    .fetch_all(&mut *tx)
-    .await?
-    {
+        next_run_at, tuning_json FROM daemon_schedules",
+    );
+    if let [task] = tasks {
+        query
+            .push(" WHERE task_id=")
+            .push_bind(task.task_id.as_str().to_owned());
+    }
+    for row in query.build().fetch_all(&mut *tx).await? {
         rows.insert(row.try_get::<String, _>("task_id")?, row);
     }
     for task in tasks {
@@ -280,6 +282,34 @@ fn refund(task: &mut ScheduleTask, intent: &Intent) -> bool {
     }
 
     false
+}
+
+/// Read the original due time, including for a manual wake-up recovered
+/// after restart. The caller owns the task write lock. Retiring this same
+/// unaccepted key in the history transaction is the final comparison.
+pub(super) async fn refund_failed(
+    journal: &dyn Journal,
+    task: &mut ScheduleTask,
+    key: &str,
+) -> Result<bool, JournalError> {
+    let pool = journal
+        .sql_pool()
+        .ok_or_else(|| JournalError::Migration("Missing dispatch journal".into()))?;
+    let json: String = sqlx::query_scalar(
+        "SELECT launch_json FROM daemon_schedules WHERE task_id=? AND launch=?
+         AND launch_state IN ('admitted','cancelled') AND launch_receipt IS NULL",
+    )
+    .bind(task.task_id.as_str())
+    .bind(key)
+    .fetch_one(pool)
+    .await?;
+    let intent: Intent = serde_json::from_str(&json)?;
+    if intent.task.task_id != task.task_id
+        || (intent.trigger == Trigger::Scheduled && intent.key() != key)
+    {
+        return Err(JournalError::Migration("The failed launch changed.".into()));
+    }
+    Ok(refund(task, &intent))
 }
 
 /// An edit won the race with the accepting append. Only undo the

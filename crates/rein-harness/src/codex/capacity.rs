@@ -74,7 +74,7 @@ pub(super) enum Raised {
     /// read as if Codex had sent it.
     Frame(Value),
     /// Codex answered a held steer's `turn/steer`.
-    SteerAnswered { tag: String, refused: bool },
+    SteerAnswered { tag: String, receipt: Option<bool> },
 }
 
 /// What the retry and steer tasks share with the session's reader.
@@ -149,22 +149,25 @@ impl HeldSteers {
     }
 
     /// Advance on either an RPC answer or timeout. Only a refusal is a
-    /// negative receipt. The matching userMessage echo is the positive one.
+    /// negative receipt. Servers without client ids confirm by RPC reply.
     pub fn answered(
         &mut self,
         tag: &str,
-        refused: bool,
+        receipt: Option<bool>,
         retry_waits: bool,
     ) -> Option<HarnessEvent> {
         if !self.sending || self.queue.front().is_none_or(|steer| steer.tag != tag) {
             return None;
         }
         self.sending = false;
-        if refused && retry_waits {
+        if receipt == Some(false) && retry_waits {
             return None;
         }
         let steer = self.queue.pop_front()?;
-        refused.then(|| declined(steer.tag))
+        receipt.map(|accepted| HarnessEvent::SteerReceipt {
+            steer_id: steer.tag,
+            accepted,
+        })
     }
 }
 
@@ -207,8 +210,9 @@ pub(super) fn deliver_next(links: &Links) {
     tokio::spawn(async move {
         let (method, mut params) = steer_request(&thread, &turn, &input.text, &input.attachments);
         params["clientUserMessageId"] = Value::String(tag.clone());
-        let refused = match request(&links, method, params, STEER_TIMEOUT, false).await {
-            Ok(_) => false,
+        let receipt = match request(&links, method, params, STEER_TIMEOUT, false).await {
+            Ok(Some(_)) => lock(&links.shared).steer_acknowledged(&tag).then_some(true),
+            Ok(None) => None,
             Err(code) => {
                 tracing::debug!(
                     target: "rein_harness::codex",
@@ -217,12 +221,12 @@ pub(super) fn deliver_next(links: &Links) {
                     "Codex declined a steer held for a capacity retry"
                 );
                 lock(&links.shared).steer_echoes.remove(&tag);
-                !echoed.load(Ordering::Acquire)
+                (!echoed.load(Ordering::Acquire)).then_some(false)
             }
         };
         let _ = links
             .raised
-            .send(Raised::SteerAnswered { tag, refused })
+            .send(Raised::SteerAnswered { tag, receipt })
             .await;
     });
 }
@@ -500,7 +504,7 @@ mod tests {
             vec![receipt("qm_2", false), receipt("qm_3", false)]
         );
         assert!(steers.sending());
-        assert_eq!(steers.answered("qm_1", false, false), None);
+        assert_eq!(steers.answered("qm_1", None, false), None);
         assert!(steers.is_empty());
         assert!(!steers.sending());
     }
@@ -512,12 +516,12 @@ mod tests {
         let mut steers = HeldSteers::default();
         steers.push(held("qm_1"));
         steers.sending = true;
-        assert_eq!(steers.answered("qm_1", true, true), None);
+        assert_eq!(steers.answered("qm_1", Some(false), true), None);
         assert!(!steers.sending());
         assert!(!steers.is_empty());
         steers.sending = true;
         assert_eq!(
-            steers.answered("qm_1", true, false),
+            steers.answered("qm_1", Some(false), false),
             Some(receipt("qm_1", false))
         );
         assert!(steers.is_empty());
@@ -531,7 +535,7 @@ mod tests {
         steers.push(held("qm_1"));
         steers.push(held("qm_2"));
         assert_eq!(
-            steers.answered("qm_1", true, false),
+            steers.answered("qm_1", Some(false), false),
             None,
             "not being written"
         );
