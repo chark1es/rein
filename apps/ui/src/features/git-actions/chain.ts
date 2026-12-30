@@ -165,6 +165,7 @@ export const NO_MESSAGE = "\u0000git.failed";
 export function unconfirmedWrite(cause: unknown): boolean {
   if (cause instanceof WriteUnconfirmedError) return true;
   if (!(cause instanceof ReinRequestError) || neverDispatched(cause)) return false;
+  if (cause.proto.code === "unsupported") return false;
   return cause.proto.code === "delivery_unclear" || clientSource(cause.proto) !== null;
 }
 

@@ -12,7 +12,11 @@ export type Hello = Extract<ResponseBody, { type: "hello" }>;
 export type Offers = Partial<Omit<Hello, "type">>;
 
 type Offered = (hello: Offers) => boolean;
-type Kind = "guardedRevertUnsupported" | "guardedDeleteUnsupported" | "guardUnsupported";
+type Kind =
+  | "guardedRevertUnsupported"
+  | "guardedDeleteUnsupported"
+  | "stagedSelectionUnsupported"
+  | "guardUnsupported";
 export type Guard = {
   /** Where the field is in the request, with dots into what it holds. */
   readonly field: string;
@@ -38,6 +42,14 @@ const pinned = (field: string): Guard => ({
   isUnasked: true,
 });
 
+// The branch pin predates checking the selected files. Even an empty
+// list means something here: no file may take new unstaged edits.
+const stagedSelection = guard(
+  "whole",
+  (hello) => hello.staged_selections === true,
+  "stagedSelectionUnsupported",
+);
+
 /** What the daemon has to compare or keep to: without that, the request is not written. */
 export const GUARDS: { readonly [K in ClientRequest["type"]]?: readonly Guard[] } = {
   queue_message: [guard("expected_revision", (hello) => hello.queue_message_revisions === true)],
@@ -54,9 +66,9 @@ export const GUARDS: { readonly [K in ClientRequest["type"]]?: readonly Guard[] 
   ],
   ungroup_threads: [guard("thread_ids", (hello) => hello.ungroup_members === true)],
   set_hidden_usage_models: [guard("seen_rows", (hello) => hello.usage_model_merges === true)],
-  generate_git_commit_message: [pinned("expect"), pinned("whole")],
+  generate_git_commit_message: [stagedSelection, pinned("expect")],
   generate_pull_request_text: [pinned("expect")],
-  git_commit: [pinned("expect"), pinned("whole")],
+  git_commit: [stagedSelection, pinned("expect")],
   git_push: [pinned("expect")],
   git_pull: [pinned("expect")],
   git_create_branch: [pinned("expect")],

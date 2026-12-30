@@ -850,6 +850,10 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pinned_writes: Option<bool>,
+        /// Checks for new unstaged edits before describing or committing selected staged files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        staged_selections: Option<bool>,
         /// A thread action, a Stop or an approval answer may be sent again
         /// after a dropped connection (ADR-210): the daemon runs a request
         /// wrapped in `once` at most once per action id and answers later
@@ -3310,6 +3314,7 @@ mod tests {
                 daemon_now,
                 mcp_edits,
                 pinned_writes,
+                staged_selections,
                 idempotent_actions,
                 pr_actions,
                 subagent_launch,
@@ -3321,6 +3326,7 @@ mod tests {
                 // ... and cannot parse the MCP editor's create or update.
                 assert!(!mcp_edits);
                 assert_eq!(pinned_writes, None);
+                assert_eq!(staged_selections, None);
                 // ... and would refuse a repeated approval answer and stop
                 // whatever runs now on a repeated Stop (ADR-210).
                 assert!(!idempotent_actions);

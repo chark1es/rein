@@ -26,6 +26,7 @@ const NEWEST: Offers = {
   usage_hidden_models: true,
   usage_model_merges: true,
   pinned_writes: true,
+  staged_selections: true,
   guarded_revert: true,
   guarded_delete: true,
   project_config: true,
@@ -374,6 +375,19 @@ describe("a guard the daemon does not know", () => {
     const proto = toProtoError(await waiting);
     expect(proto.code).toBe("unsupported");
     expect(clientSource(proto)?.kind).toBe(kind);
+    expect(older.asked).toEqual([]);
+    client.stop();
+  });
+
+  it("keeps a staged selection off a daemon that checks only the branch", async () => {
+    const older = new Socket({ ...OLDER, pinned_writes: true });
+    const client = through(older);
+    await pass();
+    for (const type of ["git_commit", "generate_git_commit_message"]) {
+      const body = { type, include_unstaged: false, paths: ["a"], whole: [] };
+      const error = await caught(client.request(ask(body)));
+      expect(clientSource(toProtoError(error))?.kind).toBe("stagedSelectionUnsupported");
+    }
     expect(older.asked).toEqual([]);
     client.stop();
   });

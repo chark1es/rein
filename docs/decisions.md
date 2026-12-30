@@ -23566,7 +23566,9 @@ app after dispatch does not cancel either step. Revoking access still does.
 For a staged-only selection, name the files the panel warned would be taken
 whole. Refuse other selected files with unstaged changes before and after
 reading the input for a commit message, before staging and before committing
-by name. Older clients omit this check.
+by name. Older clients omit this check. The app sends a named staged-only
+selection only when the current connection offers `staged_selections`.
+A daemon can check a branch without knowing how to check these files.
 
 Keep the original index before a staged-only commit too. A rejecting hook
 can reset it even when rein never ran add. Offer inspection if that index

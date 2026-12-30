@@ -459,6 +459,10 @@
       "message": "This computer can't safely delete a file a turn created yet.",
       "hint": "Update rein on that computer, then revert again. Nothing was deleted."
     },
+    "stagedSelectionUnsupported": {
+      "message": "Update rein on this computer so it can check for new unstaged edits.",
+      "hint": "Your selection was not sent."
+    },
     "guardUnsupported": {
       "message": "This computer now runs an older rein that can’t check this change first.",
       "hint": "Nothing was changed. Look at it again, then try once more."
