@@ -180,6 +180,24 @@ describe("workspace watch refcount", () => {
     expect(watchedWorkspaces()).toEqual([]);
   });
 
+  it("are sent again when taken before the computer at an address said who it is", () => {
+    let computer: string | null = null;
+    setKeptHosts({ ofComputer: () => computer, front: () => "local" } as unknown as KeptHosts);
+    const early = retainWorkspaceWatch("host_1", "/early");
+    computer = "journal:early_watch";
+    ready(client, false);
+    client.requests.length = 0;
+    ready(client, true);
+    expect(client.requests).toMatchObject([{ type: "fs_watch", workspace: "/early" }]);
+    // Not to the next one that answers there.
+    computer = "journal:early_watch_other";
+    client.requests.length = 0;
+    ready(client, true);
+    expect(client.requests).toEqual([]);
+    early();
+    setKeptHosts(null);
+  });
+
   it("are not asked of another computer, which has its own for the same folder", () => {
     let computer = "paired:a";
     setKeptHosts({ ofComputer: () => computer, front: () => "local" } as unknown as KeptHosts);

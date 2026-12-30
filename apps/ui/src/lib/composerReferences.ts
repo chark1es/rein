@@ -22,7 +22,10 @@ export type PullRequestReference = {
   repo: string;
 };
 
-export type ComposerReference = ThreadReference | PullRequestReference;
+export type ComposerReference = (ThreadReference | PullRequestReference) & {
+  /** Tells this chip from one of the same reference that was added at another time. */
+  added?: string;
+};
 
 /** Most chips one message carries. */
 export const MAX_REFERENCES = 12;
@@ -34,6 +37,11 @@ export function referenceKey(reference: ComposerReference): string {
     : `pr:${reference.url || `${reference.repo}#${reference.number}`}`;
 }
 
+/** Identity of a chip. One taken out and added again is another one of the same reference. */
+export function chipKey(reference: ComposerReference): string {
+  return `${referenceKey(reference)}\n${reference.added ?? ""}`;
+}
+
 /** `list` with `reference` added at the end, unless it is already there or full. */
 export function addReference(
   list: readonly ComposerReference[],
@@ -43,6 +51,11 @@ export function addReference(
   if (list.some((existing) => referenceKey(existing) === key)) return [...list];
   if (list.length >= MAX_REFERENCES) return [...list];
   return [...list, reference];
+}
+
+/** The chip of a reference the person adds now ({@link chipKey}). */
+export function newChip(reference: ComposerReference): ComposerReference {
+  return { ...reference, added: Math.random().toString(36).slice(2, 10) };
 }
 
 /** `list` followed by `more`, one chip per reference and at most [`MAX_REFERENCES`]. */
@@ -238,7 +251,7 @@ export function peekReferences(key: string): readonly ComposerReference[] {
 /** Reads the list again for a box that opens, when another tab changed it. */
 export function reopenReferences(key: string): void {
   if (areReferencesAsLoaded(key)) return;
-  memory.delete(key);
+  forgetList(key);
   readReferences(key);
   for (const listener of listeners.get(key) ?? []) listener();
 }
@@ -267,11 +280,21 @@ export function areReferencesStored(key: string, expected: readonly ComposerRefe
   return !unstored.has(key) && JSON.stringify(found) === JSON.stringify(expected);
 }
 
-/** Tries the lists storage did not take again, but for one another tab changed since. */
+/** The list in storage counts from now on, and what this page had of it waits for nothing. */
+function forgetList(key: string): void {
+  memory.delete(key);
+  unstored.delete(key);
+}
+
+/**
+ * Tries the lists storage did not take again. One that another tab changed since is not
+ * written over that: it is for the box that shows it, and over with once none does.
+ */
 function storeWaiting(): void {
   for (const key of [...unstored]) {
     if (unread.has(key)) writeReferences(key, memory.get(key) ?? EMPTY);
     else if (areReferencesAsLoaded(key)) store(key, readReferences(key));
+    else if (!listeners.has(key)) forgetList(key);
   }
 }
 
@@ -319,7 +342,7 @@ if (typeof window !== "undefined") {
       return;
     }
     if (!event.key.startsWith(`${STORAGE_PREFIX}thread.`)) return;
-    memory.delete(event.key);
+    forgetList(event.key);
     for (const listener of listeners.get(event.key) ?? []) listener();
   });
 }

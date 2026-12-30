@@ -15,6 +15,8 @@
     "noHostYet": "¿Aún no tienes un host? <pair>Vincula un dispositivo</pair> o ejecuta <code>{{command}}</code> en la máquina.",
     "failed": "No se pudo iniciar el hilo en {{host}}.",
     "nothingRunning": "No hay nada en ejecución.",
+    "unknown": "Puede que el hilo se haya iniciado en {{host}}.",
+    "unknownHint": "Ese equipo volvió a un estado anterior y ya no lo sabe. Tu borrador sigue aquí: mira sus hilos antes de iniciarlo de nuevo.",
     "stillStarting": "Todavía se está iniciando en {{host}}.",
     "stillStartingHint": "Obtener la rama puede tardar unos minutos. El hilo se abrirá aquí cuando esté listo; no hace falta iniciarlo de nuevo.",
     "stillStartingOfflineHint": "La conexión se cortó mientras se iniciaba. rein volverá a preguntar al servidor cuando se reconecte; no hace falta iniciarlo de nuevo.",
@@ -99,7 +101,9 @@
     "answerFailed": "No se pudo responder a esa aprobación.",
     "callBlocked": "La llamada sigue bloqueada.",
     "answerUnclear": "Puede que tu respuesta no haya llegado.",
-    "answerUnclearHint": "Si la solicitud sigue aquí, respóndela de nuevo."
+    "answerUnclearHint": "Si la solicitud sigue aquí, respóndela de nuevo.",
+    "answerOver": "Esa solicitud ya no está pendiente.",
+    "answerOverHint": "Se respondió en otro dispositivo o caducó."
   },
   "skills": {
     "folderKept": "{{name}} está en Apartadas",
@@ -751,7 +755,9 @@
     "unread": {
       "title": "No se puede leer un mensaje guardado en este dispositivo.",
       "behind": "Sigue aquí, y rein intentará leerlo de nuevo la próxima vez que se abra. Lo que esperaba después en el mismo hilo no se envió, para que nada salga fuera de orden: Reintentar lo envía.",
-      "alone": "Sigue aquí. rein lo intentará de nuevo la próxima vez que se abra."
+      "alone": "Sigue aquí. rein lo intentará de nuevo la próxima vez que se abra.",
+      "unknown": "No se pueden leer los mensajes guardados en este dispositivo.",
+      "unknownHint": "Si había alguno en espera, sigue aquí. rein lo intentará de nuevo la próxima vez que se abra."
     },
     "notSent": {
       "title": "Una respuesta no se envió.",

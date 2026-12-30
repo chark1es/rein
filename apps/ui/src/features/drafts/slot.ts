@@ -24,8 +24,8 @@ import {
 import {
   areReferencesAsLoaded,
   areReferencesStored,
+  chipKey,
   readReferences,
-  referenceKey,
   referencesKey,
   reopenReferences,
   writeReferences,
@@ -143,12 +143,12 @@ function take(slot: DraftSlot, { draft, revision, keys }: SlotDraft, sent: boole
   if (!cleared && !sent) return null;
   const files = takeFiles(trayOf(slot), keys, sent ? draft.attachments : undefined);
   if (draft.references.length > 0) {
-    const gone = new Set(draft.references.map(referenceKey));
+    const gone = new Set(draft.references.map(chipKey));
     // From the list as it is now: another window may have added one.
     reopenReferences(chipsOf(slot));
     writeReferences(
       chipsOf(slot),
-      readReferences(chipsOf(slot)).filter((chip) => !gone.has(referenceKey(chip))),
+      readReferences(chipsOf(slot)).filter((chip) => !gone.has(chipKey(chip))),
     );
   }
   tellSlots(slot, "take");

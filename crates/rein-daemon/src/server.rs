@@ -1798,8 +1798,9 @@ impl TunnelAck {
 struct Connection {
     state: AppState,
     hello_done: bool,
-    // Last cards returned on this connection, for apps predating confirmation_id.
-    pairing_cards: HashMap<String, String>,
+    // A legacy answer can identify only a device. None means that this
+    // connection has seen more than one key for it, even across empty polls.
+    pairing_cards: HashMap<String, Option<String>>,
     topics: Arc<RwLock<Vec<Topic>>>,
     ready: Arc<AtomicBool>,
     last_seq: Arc<AtomicU64>,
@@ -2466,10 +2467,12 @@ async fn handle_socket<S, E>(
     let (lane_tx, lane_rx) = mpsc::channel(ORDERED_LANE_CAPACITY);
     let mut next_input = 0_u64;
     let mut ping_sender = connection.page_queue.paired();
+    let session = connection.reads.generation.clone();
     let mut lane = tokio::spawn(ordered_lane(connection, lane_rx, Arc::clone(&pings.hello)));
     let mut finished = None;
     loop {
         tokio::select! {
+            _ = tx.closed() => break,
             // The lane stops once a reply can no longer be written.
             joined = &mut lane => {
                 finished = Some(joined);
@@ -2506,8 +2509,9 @@ async fn handle_socket<S, E>(
             }
         }
     }
-    // What the lane already holds still runs to completion, as frames read
-    // before a close always did.
+    // The lane may still be in a handler. End queued work before waiting
+    // for it. Dispatched writes keep their grant and finish independently.
+    session.send_replace(true);
     drop(lane_tx);
     let joined = match finished {
         Some(joined) => joined,
@@ -2529,7 +2533,6 @@ async fn handle_socket<S, E>(
     for handle in service_forwards {
         handle.abort();
     }
-    connection.reads.cancel();
     // Before the writer is awaited: a tunnel open still checking or dialling
     // holds a sender of the writer's queue, so only this stops it (ADR-158).
     connection.local_servers.close();
@@ -3330,6 +3333,7 @@ impl Connection {
                             diff_etags: Some(true),
                             search_details: true,
                             long_push: true,
+                            pinned_writes: Some(true),
                             idempotent_actions: true,
                             subagent_launch: true,
                             pr_actions: true,
@@ -3338,12 +3342,18 @@ impl Connection {
                 }
                 ClientRequest::PairingConfirmations => {
                     let confirmations = self.state.devices.pending_confirmations();
-                    self.pairing_cards = confirmations
-                        .iter()
-                        .filter_map(|card| {
-                            Some((card.device_id.clone(), card.confirmation_id.clone()?))
-                        })
-                        .collect();
+                    for card in &confirmations {
+                        if let Some(first) = self.pairing_cards.get_mut(&card.device_id) {
+                            if *first != card.confirmation_id {
+                                *first = None;
+                            }
+                        } else if self.pairing_cards.len() < 256 {
+                            // Bound the legacy cache without ever forgetting ambiguity.
+                            // Explicit IDs need no cache entry.
+                            self.pairing_cards
+                                .insert(card.device_id.clone(), card.confirmation_id.clone());
+                        }
+                    }
                     Ok(ResponseBody::PairingConfirmations { confirmations })
                 }
                 ClientRequest::ConfirmPairing {
@@ -3355,12 +3365,23 @@ impl Connection {
                         .state
                         .devices
                         .grants_before(self.state.devices.key_for_device(device_id.as_str()));
-                    let expected = match (confirmation_id.as_deref(), confirm) {
-                        (None, true) => self
-                            .pairing_cards
-                            .get(device_id.as_str())
-                            .map(String::as_str),
-                        (id, _) => id,
+                    let expected = match confirmation_id.as_deref() {
+                        Some(id) => Some(id),
+                        None => match self.pairing_cards.get(device_id.as_str()) {
+                            Some(Some(first)) => Some(first.as_str()),
+                            Some(None) => {
+                                return Some(refused(
+                                    timer,
+                                    id,
+                                    ProtoError::new(
+                                        ProtoErrorCode::Conflict,
+                                        "The pairing key for this device has changed",
+                                        "Reconnect or update the app and compare the digits again",
+                                    ),
+                                ));
+                            }
+                            None => None,
+                        },
                     };
                     let (decided, persisted) = match self.state.devices.decide_pending(
                         device_id.as_str(),
@@ -7385,10 +7406,13 @@ mod tests {
         type Item = Result<Message, std::io::Error>;
 
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            self.get_mut()
-                .inbound
-                .poll_recv(cx)
-                .map(|message| message.map(Ok))
+            let inbound = &mut self.get_mut().inbound;
+            let next = inbound.poll_recv(cx);
+            if matches!(next, Poll::Ready(Some(Message::Close(_)))) {
+                // Let the test know the reader has consumed the close.
+                inbound.close();
+            }
+            next.map(|message| message.map(Ok))
         }
     }
 
@@ -7459,7 +7483,14 @@ mod tests {
                 },
             );
             match socket.reply(1).await {
-                Ok(ResponseBody::Hello { ping, .. }) => assert!(ping, "the hello offers ping"),
+                Ok(ResponseBody::Hello {
+                    ping,
+                    pinned_writes,
+                    ..
+                }) => {
+                    assert!(ping, "the hello offers ping");
+                    assert_eq!(pinned_writes, Some(true));
+                }
                 other => panic!("expected the hello, got {other:?}"),
             }
             socket
@@ -7638,6 +7669,37 @@ mod tests {
             Ok(ResponseBody::Subscribed { .. })
         ));
         socket.task.abort();
+    }
+
+    #[tokio::test]
+    async fn socket_loss_closes_admission_before_the_ordered_lane_drains() {
+        let (_data, state, _) = replay_fixture().await;
+        let mut socket = LiveSocket::open(&state).await;
+        let held = state.manager.lock_append().await;
+        socket.send(
+            2,
+            ClientRequest::Subscribe {
+                watch_damaged_threads: None,
+                since_boot_id: None,
+                topics: vec![Topic::All],
+                since_seq: None,
+                accepts_snapshot: false,
+                thread_ids: None,
+            },
+        );
+        let mut settings = state.worktree_settings.get();
+        let before = settings.branch_prefix.clone();
+        settings.branch_prefix = "never-dispatched/".into();
+        socket.send(3, ClientRequest::SetWorktreeSettings { settings });
+        socket.to_daemon.send(Message::Close(None)).unwrap();
+        within("reader saw close", socket.to_daemon.closed()).await;
+        drop(held);
+        // The memory sink remains open so we can inspect the drain.
+        socket.reply(2).await.unwrap();
+        let refusal = socket.reply(3).await.unwrap_err();
+        assert_eq!(refusal.code, ProtoErrorCode::Forbidden);
+        assert_eq!(state.worktree_settings.get().branch_prefix, before);
+        socket.task.await.unwrap();
     }
 
     /// The control case: anything but a ping still waits its turn.
@@ -9002,7 +9064,7 @@ mod tests {
     pub(crate) async fn disconnected_forge_write(
         forge: Arc<ForgeService>,
         body: ClientRequest,
-        on_first_merge: impl FnOnce(watch::Sender<()>),
+        on_first_merge: impl FnOnce(watch::Sender<bool>),
     ) {
         let (_data, mut state, _) = replay_fixture().await;
         state.forge = forge;
@@ -9014,6 +9076,77 @@ mod tests {
             rx.recv().await.is_none(),
             "the expired session received an answer"
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_forge_changes_leave_stop_free_and_recheck_accounts_before_dispatch() {
+        let (_data, mut state, thread_id) = replay_fixture().await;
+        let (server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let (mut conn, mut rx) = replay_connection(&state, 8);
+        let (_, slow_link) = conn.reads.order(reads::Kind::LinkChange);
+        let (_, slow_change) = conn.reads.order(reads::Kind::ForgeChange);
+        let requests = [
+            ClientRequest::LinkPullRequest {
+                thread_id: thread_id.clone(),
+                account_id: None,
+                repo: repo.clone(),
+                number: 7,
+            },
+            ClientRequest::WatchPullRequest {
+                thread_id: thread_id.clone(),
+                repo: repo.clone(),
+                number: 7,
+            },
+            ClientRequest::LinkIssue {
+                thread_id: thread_id.clone(),
+                account_id: None,
+                scope: rein_protocol::IssueScope::Forge { repo: repo.clone() },
+                issue_id: "5".into(),
+            },
+            ClientRequest::ForgeRerunChecks {
+                account_id: None,
+                repo: repo.clone(),
+                number: 7,
+                expected_head: Some("abcd".into()),
+            },
+            ClientRequest::ForgeHandPrToAgent {
+                account_id: None,
+                repo,
+                number: 7,
+                thread_id: Some(thread_id.clone()),
+                target: None,
+                review_thread_id: None,
+            },
+        ];
+        let count = requests.len();
+        for (i, body) in requests.into_iter().enumerate() {
+            let text = serde_json::to_string(&ClientFrame { id: i as u64, body }).unwrap();
+            assert!(within("dispatch", conn.handle_text(&text)).await.is_none());
+        }
+        let stop = ClientFrame {
+            id: 10,
+            body: ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        };
+        let text = serde_json::to_string(&stop).unwrap();
+        assert!(within("Stop", conn.handle_text(&text)).await.is_some());
+        assert!(rx.try_recv().is_err());
+        let before = server.received_requests().await.unwrap().len();
+        state.forge.remove_account("acct_pr").unwrap();
+        drop((slow_link, slow_change));
+        for _ in 0..count {
+            let Some(Outbound::Text(text)) = within("expired account", rx.recv()).await else {
+                panic!("expected refusal")
+            };
+            assert!(matches!(
+                serde_json::from_str::<ServerFrame>(&text).unwrap(),
+                ServerFrame::Response { result: Err(_), .. }
+            ));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
     }
 
     #[tokio::test]
@@ -9263,8 +9396,17 @@ mod tests {
                 .after_saves(1, 1, ClientRequest::SetWorktreeSettings { settings })
                 .is_none()
         );
-        connection.reads.cancel();
+        // The reader sees the close while the lane still owns connection.
+        let session = connection.reads.generation.clone();
+        session.send_replace(true);
         drop(held);
+        // A frame already in the lane must not revive admission, even
+        // if an engine replacement is processed during the drain.
+        connection.reads.cancel();
+        let body = ClientRequest::SetWorktreeSettings {
+            settings: state.worktree_settings.get(),
+        };
+        assert!(reads::Gate::new(&connection, &body).is_err());
         drop(connection);
         assert!(rx.recv().await.is_none());
         assert_eq!(state.worktree_settings.get().branch_prefix, before);

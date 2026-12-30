@@ -193,6 +193,7 @@
     "incomplete": "オープン中のプルリクエストが多すぎて、スタック全体を確認できません",
     "merge": "下から順にマージ…",
     "failed": "スタックは変更されませんでした。",
+    "unknown": "スタックが変更されたかどうかは不明です。",
     "ask": {
       "restack": "このスタックを {{base}} にリベースしますか？",
       "restackBody": "各レイヤーを下のレイヤーにリベースし、すべてのブランチをまとめて強制プッシュします。コミットが書き換えられるため、チェックアウト済みの人は手元のコピーをリセットする必要があります。この一覧を読み込んだ後にブランチが動いていた場合は、何も変更されません。",
@@ -450,7 +451,10 @@
     "actUnknown": "#{{number}} の結果を確認できませんでした。状態を読み込めしだい、ページに表示します。",
     "openThread": "スレッドを開く",
     "replyUnknown": "返信が投稿されたかどうかは不明です。",
-    "commentUnknown": "コメントが投稿されたかどうかは不明です。"
+    "commentUnknown": "コメントが投稿されたかどうかは不明です。",
+    "handUnknown": "PR がエージェントに渡されたかどうかは不明です。",
+    "handUnknownBody": "すでに作業を始めている可能性があります。もう一度渡す前に、スレッドを確認してください。",
+    "rerunUnknown": "チェックが再実行されたかどうかは不明です。"
   },
   "linked": {
     "items": "リンクされた項目",
@@ -511,8 +515,10 @@
     "waiting": "待機中…",
     "working": "処理中…",
     "failed": "#{{number}} は変更されませんでした。{{message}}",
+    "unknown": "#{{number}} が変更されたかどうかは不明です。{{message}}",
     "dismiss": "閉じる",
     "someFailed_other": "{{count, number}} 件のプルリクエストは変更されませんでした。",
+    "someUnknown_other": "{{count, number}} 件のプルリクエストは、変更されたかどうか不明です。",
     "someFailedBody": "理由は各行に表示されています。",
     "closed_other": "{{count, number}} 件のプルリクエストをクローズしました。",
     "askTitle_other": "{{count, number}} 件のプルリクエストをクローズしますか？",
@@ -574,6 +580,7 @@
     "changedMeanwhile": "編集を始めた後に誰かがこの文章を変更したため、何も保存されていません。相手の版は下にあります。もう一度保存すると置き換わります。",
     "addReaction": "リアクションを追加",
     "reactFailed": "リアクションは変更されませんでした。",
+    "reactUnknown": "リアクションが変更されたかどうかは不明です。",
     "reactionCount": "{{name}}: {{total}}",
     "reactions": {
       "thumbs_up": "いいね",

@@ -30,7 +30,7 @@ impl Key {
     }
 }
 
-fn group(path: &Path) -> PathBuf {
+pub(in crate::server) fn group(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let path = crate::service::strip_verbatim_prefix(path.to_owned());

@@ -99,6 +99,7 @@
     "checkStart": "查看之前的启动",
     "savedStart": "此处之前的一次启动可能仍在进行：“{{prompt}}”。点击开始会先查看它，再发送新的内容。",
     "reconnectToStart": "重新连接后才能开始对话。",
+    "otherComputer": "现在由另一台电脑响应，因此没有启动任何内容。你的草稿仍属于原来的电脑。",
     "noHostAvailable": "没有可用的在线主机。",
     "describeFirst": "请先描述任务。",
     "chatTitle": "新聊天",
@@ -222,6 +223,7 @@
     },
     "noCommitYet": "尚无提交",
     "before": "之前：{{place}}",
+    "fetchesFrom": "获取地址：{{url}}",
     "now": "现在：{{place}}",
     "noDestination": {
       "several": "此工作区有多个远程仓库，rein 不会猜测推送目标：其中没有 origin，或者所选的远程仓库有多个地址。请在终端中选择一个，然后刷新：",
@@ -896,6 +898,7 @@
     "still": "仍然无法读取。没有任何更改，对话依然保留。",
     "readable": "现在可以重新阅读了。rein 下次启动后，它就能正常使用。",
     "readableOn": "现在可以重新阅读了。{{name}} 上的 rein 下次启动后，它就能正常使用。",
+    "readableOnHold": "现在可以重新阅读了。它的工作仍会搁置。",
     "open": "打开",
     "tooLarge": "它超过了这部手机可以保存的 {{limit}}。请在 {{name}} 上打开 rein 并在那里导出。",
     "missing": "这个对话已不在电脑上。电脑可能恢复了备份。"

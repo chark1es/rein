@@ -1,6 +1,14 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { NativeSubagent, ThreadSummary } from "@/gen";
@@ -11,17 +19,22 @@ import { installPopupStubs } from "@/test/popups";
 
 import { hoverFacts } from "./SubagentHoverCard";
 import { SubagentsPanel } from "./SubagentsPanel";
+import { useNativeTranscript } from "./subagentActions";
 import { rowFromNative } from "./subagentRows";
 import { subagentStore } from "./subagentStore";
 
 await ensureNamespaces(["thread"]);
 
-const request = vi.hoisted(() => vi.fn());
+const { request, client } = vi.hoisted(() => {
+  const request = vi.fn();
+  // One connection, and the number of the computer it reached.
+  return { request, client: { request, computer: 1 } };
+});
 vi.mock("@/lib/store/appStore", async (original) => {
   const actual = await original<typeof import("@/lib/store/appStore")>();
   return {
     ...actual,
-    threadTarget: (id: string) => ({ key: null, threadId: id, client: { request } }),
+    threadTarget: (id: string) => ({ key: null, threadId: id, client }),
   };
 });
 
@@ -199,6 +212,29 @@ describe("a harness subagent's transcript (ADR-156)", () => {
     expect(
       screen.getByText("Hidden: this step may hold a secret that is no longer masked."),
     ).toBeTruthy();
+  });
+
+  it("asks from the start again when another computer answers there", async () => {
+    vi.useFakeTimers();
+    try {
+      const subagent = native({ task_id: "c1", title: "Cursor" });
+      request.mockResolvedValue({
+        type: "native_subagent_transcript",
+        transcript: { task_id: "c1", found: true, truncated: false, entries: [], cursor: 7 },
+      });
+      const asked = () => request.mock.calls.at(-1)?.[0].request;
+      const view = renderHook(() => useNativeTranscript("thr_tx", subagent, true));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(2_000)));
+      expect(asked()).toMatchObject({ after: 7 });
+      client.computer = 2;
+      await act(async () => void (await vi.advanceTimersByTimeAsync(2_000)));
+      expect(asked()).not.toHaveProperty("after");
+      view.unmount();
+    } finally {
+      client.computer = 1;
+      vi.useRealTimers();
+    }
   });
 
   it("says so when the harness no longer has the record", async () => {

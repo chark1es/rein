@@ -989,6 +989,25 @@ describe("only what the person saw goes out", () => {
     expect(writes()).toHaveLength(3);
   });
 
+  it("keeps the daemon's own words beside what is different now", async () => {
+    const workspace = pinning({ ...DIRTY, head_commit: SEEN });
+    const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
+    const message = "The earlier staging was kept. Look at it with: git ls-files --stage";
+    request.mockImplementation(async (body: Body) => {
+      if (body.type !== "git_commit") return answer(body);
+      workspace.head_commit = LATER;
+      throw new ReinRequestError({ code: "conflict", message, hint: null });
+    });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Commit failed" })),
+    );
+    const { description } = pushToast.mock.calls.at(-1)?.[0] ?? {};
+    expect(description).toContain(message);
+    expect(description).toContain("feature/widget has another latest commit now");
+  });
+
   it("never lets an open question go on with a commit that came in behind it", async () => {
     const workspace = pinning(ON_MAIN);
     const { onPanelOpenChange } = renderButton();
@@ -1151,6 +1170,19 @@ describe("only what the person saw goes out", () => {
       fireEvent.click(await screen.findByRole("button", { name: "Pull" }));
       await waitFor(() => expect(pulls()).toHaveLength(1));
       expect(pulls()[0]).toMatchObject({ push_url: URL, fetch_url: FROM });
+    });
+
+    it.each([
+      ["another address", FROM, `Fetches from ${FROM}`],
+      ["the push address", undefined, null],
+    ])("says before the press that it is from %s", async (_what, from, words) => {
+      daemon({ status: behind(from) });
+      renderButton();
+      await screen.findByRole("button", { name: "Pull" });
+      fireEvent.click(screen.getByRole("button", { name: "Git action options" }));
+      const item = await screen.findByRole("menuitem", { name: /^Pull/ });
+      if (words) expect(item.textContent).toContain(words);
+      else expect(item.textContent).toBe("Pull");
     });
 
     it.each([

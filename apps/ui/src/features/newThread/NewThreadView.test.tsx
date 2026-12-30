@@ -2177,6 +2177,47 @@ describe("NewThreadView drafts", () => {
     expect(mock.discarded).toEqual([]);
   });
 
+  it.each([false, true])(
+    "starts nothing on another computer that answers while the files are checked (background: %s)",
+    async (background) => {
+      let answer: (value: ReturnType<typeof mock.submissionOf> | null) => void = () => undefined;
+      const prepareSubmit = vi.fn(
+        () =>
+          new Promise<ReturnType<typeof mock.submissionOf> | null>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      mock.attachments.prepareSubmit = prepareSubmit;
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      let owner = "journal:start_first";
+      setKeptHosts({
+        ofThread: () => null,
+        ofComputer: () => owner,
+        ofClient: () => owner,
+        front: () => "local",
+        countOf: () => 0,
+        hasThread: () => false,
+        mayTake: () => true,
+        remember: () => undefined,
+      });
+
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      fireEvent.change(textarea(), { target: { value: "for the first one" } });
+      const keys = { key: "Enter", code: "Enter", ctrlKey: true, altKey: background };
+      fireEvent.keyDown(textarea(), keys);
+      await waitFor(() => expect(prepareSubmit).toHaveBeenCalledTimes(1));
+
+      // The same host name, and another daemon.
+      owner = "journal:start_second";
+      await act(async () => answer(mock.submissionOf([])));
+      expect(mock.createThread).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("for the first one");
+      resetKeptHostsForTests();
+    },
+  );
+
   it("keeps Start disabled while a start is in flight, even when hosts or harnesses refresh", async () => {
     let finish: (ok: boolean) => void = () => undefined;
     mock.createThread.mockImplementation(

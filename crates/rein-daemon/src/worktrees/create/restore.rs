@@ -711,36 +711,86 @@ fn short(commit: &str) -> &str {
     commit.get(..8).unwrap_or(commit)
 }
 
+const INSPECTION_LIMIT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Default)]
+struct Folder {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    inspection_deadline: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
 /// Nobody else checks this folder out again, or adopts what is there.
-pub(crate) type FolderHold = tokio::sync::OwnedMutexGuard<()>;
+#[derive(Debug)]
+pub(crate) struct FolderHold {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    folder: Arc<Folder>,
+}
+
+impl Drop for FolderHold {
+    fn drop(&mut self) {
+        // Also clear a panicked worker's deadline before yielding the lock.
+        *lock(&self.folder.inspection_deadline) = None;
+    }
+}
 
 /// One lock per folder being checked out again, so threads that share it
 /// restore it once and none starts in half a checkout.
 #[derive(Default)]
-pub(super) struct Folders(
-    std::sync::Mutex<std::collections::BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
-);
+pub(super) struct Folders(std::sync::Mutex<std::collections::BTreeMap<PathBuf, Arc<Folder>>>);
 
 impl Folders {
-    fn folder(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    fn folder(&self, path: &Path) -> Arc<Folder> {
         let mut folders = lock(&self.0);
         folders.retain(|_, folder| Arc::strong_count(folder) > 1);
         Arc::clone(folders.entry(path.to_path_buf()).or_default())
     }
 
     async fn hold(&self, path: &Path) -> FolderHold {
-        self.folder(path).lock_owned().await
+        let folder = self.folder(path);
+        let guard = folder.gate.clone().lock_owned().await;
+        FolderHold {
+            _guard: guard,
+            folder,
+        }
+    }
+
+    /// Preserve our place behind setups and restores. Only a filesystem
+    /// inspection still running past its own deadline can fail a start.
+    async fn for_start(&self, path: &Path) -> Result<FolderHold, String> {
+        let folder = self.folder(path);
+        let mut waiting = std::pin::pin!(folder.gate.clone().lock_owned());
+        loop {
+            if let Ok(guard) = tokio::time::timeout(INSPECTION_LIMIT, &mut waiting).await {
+                return Ok(FolderHold {
+                    _guard: guard,
+                    folder,
+                });
+            }
+            if lock(&folder.inspection_deadline)
+                .is_some_and(|end| tokio::time::Instant::now() >= end)
+            {
+                return Err(format!(
+                    "An earlier folder check is still using {}.",
+                    path.display()
+                ));
+            }
+        }
     }
 
     fn try_hold(&self, path: &Path) -> Option<FolderHold> {
-        self.folder(path).try_lock_owned().ok()
+        let folder = self.folder(path);
+        let guard = folder.gate.clone().try_lock_owned().ok()?;
+        Some(FolderHold {
+            _guard: guard,
+            folder,
+        })
     }
 
     /// Whether somebody is checking `path` out again right now.
     fn held(&self, path: &Path) -> bool {
         lock(&self.0)
             .get(path)
-            .is_some_and(|folder| folder.try_lock().is_err())
+            .is_some_and(|folder| folder.gate.try_lock().is_err())
     }
 }
 
@@ -751,8 +801,14 @@ async fn inspect_folder(
     folder: FolderHold,
     inspect: impl FnOnce() -> Result<Look, RestoreError> + Send + 'static,
 ) -> Result<(Look, FolderHold), RestoreError> {
-    let worker = tokio::task::spawn_blocking(move || inspect().map(|look| (look, folder)));
-    tokio::time::timeout(Duration::from_secs(15), worker)
+    let deadline = tokio::time::Instant::now() + INSPECTION_LIMIT;
+    *lock(&folder.folder.inspection_deadline) = Some(deadline);
+    let worker = tokio::task::spawn_blocking(move || {
+        let look = inspect()?;
+        *lock(&folder.folder.inspection_deadline) = None;
+        Ok((look, folder))
+    });
+    tokio::time::timeout_at(deadline, worker)
         .await
         .map_err(|_| {
             RestoreError::early(
@@ -769,6 +825,10 @@ impl WorktreeCreator {
     /// it back (ADR-267).
     pub(crate) async fn hold_folder(&self, path: &Path) -> FolderHold {
         self.restoring.hold(path).await
+    }
+
+    pub(crate) async fn hold_for_start(&self, path: &Path) -> Result<FolderHold, String> {
+        self.restoring.for_start(path).await
     }
 
     /// [`Self::hold_folder`], unless somebody has it.

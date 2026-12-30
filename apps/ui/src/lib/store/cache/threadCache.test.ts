@@ -1201,11 +1201,19 @@ describe("whose a saved host is (ADR-323)", () => {
       // Read where it is meanwhile.
       expect((await cache.loadLog(own, "t1"))?.nextSeq).toBe(11);
       expect(await underOldName(backend)).toHaveLength(2);
-      return backend;
+      return { backend, open: cache };
     }
 
+    it("reads none of them once a tab of the older build wrote there, while the app stays open", async () => {
+      const { backend, open } = await closedBetween();
+      const older = new ThreadCache(backend);
+      await older.saveHost("machine:b", snapshot(SAME, { machineId: "b" }));
+      await older.saveLogs(SAME, [{ threadId: "t1", log: log([turn("u1", "of b")], 99) }]);
+      expect(await open.loadLog(own, "t1")).toBeNull();
+    });
+
     it("moves them at the next start", async () => {
-      const backend = await closedBetween();
+      const { backend } = await closedBetween();
       const cache = new ThreadCache(backend);
       await cache.loadTarget("machine:a", "machine:a");
       expect((await cache.loadLog(own, "t1"))?.nextSeq).toBe(11);
@@ -1214,7 +1222,7 @@ describe("whose a saved host is (ADR-323)", () => {
     });
 
     it("uses none of them where a tab of the older build has written there since", async () => {
-      const backend = await closedBetween();
+      const { backend } = await closedBetween();
       const older = new ThreadCache(backend);
       await older.saveHost("machine:b", snapshot(SAME, { machineId: "b" }));
       await older.saveLogs(SAME, [{ threadId: "t1", log: log([turn("u1", "of b")], 99) }]);

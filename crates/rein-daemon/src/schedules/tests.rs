@@ -1141,6 +1141,35 @@ fn event(secret: &str, action: &str) -> WebhookRequest {
 }
 
 #[tokio::test]
+async fn an_interrupted_launch_announces_its_hold_and_records_a_skipped_webhook() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let (task, secret) = opened_only(&f).await;
+    let mut changes = f.service.subscribe();
+    let (_, reservation) = f
+        .service
+        .admit(&task.task_id, Trigger::Webhook, None)
+        .await
+        .unwrap();
+    drop(reservation);
+    f.service.run_due_settled().await;
+    let ScheduleEvent::Upserted { task: shown } = changes.try_recv().unwrap() else {
+        panic!("expected the hold");
+    };
+    assert_eq!(
+        shown.last_run.as_ref().unwrap().detail.as_deref(),
+        Some(HELD_INTERRUPTED)
+    );
+    assert!(f.service.runs(&task.task_id).await.unwrap().is_empty());
+    assert_eq!(
+        deliver(&f.service, &secret, event(&secret, "opened")).await,
+        WebhookOutcome::Skipped
+    );
+    let history = f.service.runs(&task.task_id).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].outcome, ScheduleRunOutcome::Skipped);
+}
+
+#[tokio::test]
 async fn a_delivery_that_does_not_match_starts_nothing_and_blocks_nothing() {
     let (harness, gate) = FakeHarness::new().with_start_gate();
     let clock = Arc::new(ManualClock::at(Utc::now()));
@@ -3984,8 +4013,54 @@ async fn a_paused_wakeup_recovers_its_slot_when_the_failure_is_saved() {
     let paused = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
     assert!(!paused.once_consumed);
     assert!(paused.next_run_at.is_none());
-    let resumed = f.service.set_enabled(&task.task_id, true).await.unwrap();
+    f.clock.advance(chrono::Duration::minutes(20));
+    let restarted = reopen_dispatch(&f).await;
+    let resumed = restarted.set_enabled(&task.task_id, true).await.unwrap();
     assert_eq!(resumed.next_run_at, task.next_run_at);
+}
+
+#[tokio::test]
+async fn a_repeatedly_failed_once_prompt_pauses_before_the_hourly_retry() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let thread = a_finished_thread(&f).await;
+    let task = wakeup_for(&f, &thread, 10).await;
+    f.clock.advance(chrono::Duration::minutes(11));
+    for attempt in 1..=8 {
+        f.manager.fail_next_append("cannot accept this prompt");
+        f.service.run_due_settled().await;
+        let saved = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+        assert_eq!(saved.enabled, attempt < 8);
+        assert!(!saved.once_consumed);
+        f.clock.advance(backoff_for(attempt));
+    }
+    assert!(f.service.next_due().await.is_none());
+    assert!(f.service.wakeups_for(&thread).is_empty());
+    let restarted = reopen_dispatch(&f).await;
+    restarted.run_due_settled().await;
+    assert_eq!(restarted.runs(&task.task_id).await.unwrap().len(), 8);
+    let resumed = restarted.set_enabled(&task.task_id, true).await.unwrap();
+    assert_eq!(resumed.next_run_at, task.next_run_at);
+    assert_eq!(resumed.once_retry, task.next_run_at.map(|due| (due, 0)));
+}
+
+#[tokio::test]
+async fn retrying_history_after_an_edit_refunds_without_delaying_the_new_prompt() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let thread = a_finished_thread(&f).await;
+    let task = wakeup_for(&f, &thread, 10).await;
+    f.manager.fail_next_append("prompt refused");
+    f.service.fail_next_commit();
+    assert!(f.service.run_now(&task.task_id).await.is_err());
+    let mut edit = task.draft();
+    edit.prompt = "corrected before history".into();
+    f.service.update(&task.task_id, edit).await.unwrap();
+    f.clock.advance(backoff_for(1));
+    f.service.flush_pending(f.clock.now()).await;
+    let saved = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+    assert_eq!(saved.next_run_at, task.next_run_at);
+    assert!(!saved.once_consumed);
+    assert!(!lock(&f.service.inner.admission_retry).contains_key(&task.task_id));
+    assert!(!lock(&f.service.inner.retries).contains_key(&task.task_id));
 }
 
 #[tokio::test]
@@ -5197,6 +5272,72 @@ async fn skips_cannot_evict_the_overlap_guard() {
 }
 
 #[tokio::test]
+async fn editing_a_recovered_manual_wakeup_retires_its_launch_and_returns_the_slot() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let thread = a_finished_thread(&f).await;
+    let wake = wakeup_for(&f, &thread, 10).await;
+    let (_, reservation) = f
+        .service
+        .admit(&wake.task_id, Trigger::Manual, None)
+        .await
+        .unwrap();
+    drop(reservation);
+    let restarted = reopen_dispatch(&f).await;
+    let mut edit = wake.draft();
+    edit.prompt = "corrected wake-up".into();
+    restarted.update(&wake.task_id, edit).await.unwrap();
+    restarted.run_due_settled().await;
+    let saved = f.journal.schedule(&wake.task_id).await.unwrap().unwrap();
+    assert!(!saved.once_consumed);
+    assert_eq!(saved.next_run_at, wake.next_run_at);
+    assert_eq!(restarted.next_due().await, wake.next_run_at);
+    assert!(restarted.runs(&wake.task_id).await.unwrap().is_empty());
+    let launch: Option<String> =
+        sqlx::query_scalar("SELECT launch FROM daemon_schedules WHERE task_id=?")
+            .bind(wake.task_id.as_str())
+            .fetch_one(f.journal.sql_pool().unwrap())
+            .await
+            .unwrap();
+    assert!(launch.is_none());
+}
+
+#[tokio::test]
+async fn a_failed_cancellation_keeps_the_recovered_wakeup_on_hold() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let thread = a_finished_thread(&f).await;
+    let wake = wakeup_for(&f, &thread, 10).await;
+    let (_, reservation) = f
+        .service
+        .admit(&wake.task_id, Trigger::Manual, None)
+        .await
+        .unwrap();
+    drop(reservation);
+    let restarted = reopen_dispatch(&f).await;
+    let mut edit = wake.draft();
+    edit.prompt = "new wake-up".into();
+    restarted.update(&wake.task_id, edit).await.unwrap();
+    let pool = f.journal.sql_pool().unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse_cancel BEFORE UPDATE OF launch ON daemon_schedules
+         WHEN NEW.launch IS NULL BEGIN SELECT RAISE(ABORT, 'cannot retire'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    restarted.run_due_settled().await;
+    assert!(lock(&restarted.inner.held_launches).contains_key(&wake.task_id));
+    assert!(restarted.run_now(&wake.task_id).await.is_err());
+    sqlx::query("DROP TRIGGER refuse_cancel")
+        .execute(pool)
+        .await
+        .unwrap();
+    f.clock.advance(backoff_for(1));
+    restarted.run_due_settled().await;
+    assert_eq!(restarted.next_due().await, wake.next_run_at);
+    assert!(restarted.runs(&wake.task_id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn an_unaccepted_manual_request_survives_without_spending_the_clock_slot() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let task = f
@@ -5228,6 +5369,29 @@ async fn an_unaccepted_manual_request_survives_without_spending_the_clock_slot()
 }
 
 #[tokio::test]
+async fn a_wakeup_for_a_different_provider_is_paused_after_one_failure() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let id = a_finished_thread(&f).await;
+    let original = wakeup_for(&f, &id, 10).await;
+    let mut draft = original.draft();
+    f.service.delete(&original.task_id).await.unwrap();
+    draft.harness = HarnessKind::Codex;
+    let wake = f
+        .service
+        .create_for_thread(draft, id.clone())
+        .await
+        .unwrap();
+    f.clock.advance(chrono::Duration::minutes(11));
+    f.service.run_due_settled().await;
+    let paused = f.journal.schedule(&wake.task_id).await.unwrap().unwrap();
+    assert!(!paused.enabled && !paused.once_consumed);
+    assert!(f.service.wakeups_for(&id).is_empty());
+    f.clock.advance(chrono::Duration::hours(2));
+    f.service.run_due_settled().await;
+    assert_eq!(f.service.runs(&wake.task_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn an_existing_thread_cannot_take_a_task_for_another_provider() {
     for destination in [
         ScheduleDestination::ContinueThread,
@@ -5241,6 +5405,9 @@ async fn an_existing_thread_cannot_take_a_task_for_another_provider() {
         let task = f.service.create_for_thread(task, id.clone()).await.unwrap();
         let error = f.service.run_now(&task.task_id).await.unwrap_err();
         assert!(error.to_string().contains("harness or agent"), "{error}");
+        let paused = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+        assert!(!paused.enabled);
+        assert!(paused.next_run_at.is_none());
         assert_eq!(prompts.get().len(), 1);
         assert_eq!(f.manager.thread_queue_len(&id).await, Some(0));
     }
@@ -5365,6 +5532,22 @@ async fn an_edit_compares_what_was_seen_even_if_the_clock_stepped_back() {
         .await
         .unwrap();
     assert!(edited.updated_at > paused.updated_at);
+}
+
+#[tokio::test]
+async fn a_task_cannot_silently_trim_its_workspace_to_another_folder() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let mut draft = draft(
+        &f.workspace_path,
+        every_minute(),
+        ScheduleDestination::NewThread,
+    );
+    draft.workspace_path.push(' ');
+    assert!(matches!(
+        f.service.create(draft).await,
+        Err(ScheduleServiceError::Invalid(_))
+    ));
+    assert!(f.service.list().await.is_empty());
 }
 
 #[tokio::test]

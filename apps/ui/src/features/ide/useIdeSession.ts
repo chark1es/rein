@@ -25,6 +25,7 @@ import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import { getClient, onAppEvent } from "@/lib/store/appStore";
 import { useWorkOwner } from "@/lib/store/cache/keptWork";
 import type { MachineKey } from "@/lib/store/machines";
+import { frontPane } from "@/lib/store/pageOwner";
 import { daemonPagesBranches } from "./branchPages";
 import { conflictFromWrite, keepMineBaseEtag } from "./conflict";
 import {
@@ -74,6 +75,8 @@ export type WorkspaceOption = {
    * computers can have the same one, and the same path on it.
    */
   computer?: MachineKey | null;
+  /** Whose the folder is (`frontPane`): what is asked of it goes to that computer alone. */
+  owner?: string;
   /** The git branch the folder is on, when that is known. */
   branch?: string | null;
   threadId: ThreadId | null;
@@ -416,8 +419,26 @@ function withKeptTabs(current: IdeState, kept: readonly IdeTab[]): IdeState {
 export function ideCacheForTests(): IdeWorkspaceCache {
   return IDE_CACHE;
 }
-const projectKey = ({ computer, host, path }: WorkspaceOption) =>
-  [...(computer ? [computer] : []), host, path].join("\u0000");
+/**
+ * The key of a workspace in this page. Its owner, once a view says it, is one computer
+ * also after another pairing took its way in over.
+ */
+const projectKey = ({ owner, computer, host, path }: WorkspaceOption) =>
+  [...(owner ? [owner] : computer ? [computer] : []), host, path].join("\u0000");
+
+/**
+ * Asks the computer a workspace is on. What takes more than one step goes on after a
+ * wait, and by then another computer can be in front, with the same folder and the same
+ * file in it: nothing is read or written there.
+ */
+type Ask = ReturnType<typeof getClient>["request"];
+const askOf = (target: WorkspaceOption): Ask => {
+  if (target.owner === undefined || target.owner === frontPane()) {
+    const client = getClient();
+    return client.request.bind(client);
+  }
+  return () => Promise.reject(new ReinRequestError(clientProto("internal", "notConnected")));
+};
 const fileKey = (project: string, path: string) => `${project}\u0000${path}`;
 
 /** How long after a change on disk the open diff is read again. */
@@ -556,7 +577,7 @@ export function useIdeSession(
       if (!target) return;
       const key = projectKey(target);
       try {
-        const response = await getClient().request({
+        const response = await askOf(target)({
           type: "fs_list",
           host: target.host,
           workspace: target.path,
@@ -589,7 +610,7 @@ export function useIdeSession(
       const key = projectKey(target);
       let listing: FsListing | null = null;
       try {
-        const response = await getClient().request({
+        const response = await askOf(target)({
           type: "fs_list",
           host: target.host,
           workspace: target.path,
@@ -643,7 +664,7 @@ export function useIdeSession(
         const begun = readBegins();
         let read: DiskRead;
         try {
-          const response = await getClient().request({
+          const response = await askOf(target)({
             type: "fs_read",
             host: target.host,
             workspace: target.path,
@@ -879,7 +900,7 @@ export function useIdeSession(
       const key = projectKey(target);
       const file = fileKey(key, path);
       const writing = writeInTurn(file, start, content, own, async (etag) => {
-        const response = await getClient().request({
+        const response = await askOf(target)({
           type: "fs_write",
           host: target.host,
           workspace: target.path,
@@ -1224,7 +1245,7 @@ export function useIdeSession(
         diffError: null,
       }));
       try {
-        const response = await getClient().request({
+        const response = await askOf(target)({
           type: "fs_diff",
           host: target.host,
           workspace: target.path,
@@ -1270,7 +1291,7 @@ export function useIdeSession(
       const token = diffRequestRef.current;
       setState((current) => ({ ...current, filesLoading: true, filesError: null }));
       try {
-        const response = await getClient().request({
+        const response = await askOf(target)({
           type: "fs_diff_files",
           host: target.host,
           workspace: target.path,
@@ -1312,7 +1333,7 @@ export function useIdeSession(
       const token = diffRequestRef.current;
       setState((current) => ({ ...current, commitsLoading: true, commitsError: null }));
       try {
-        const response = await getClient().request({
+        const response = await askOf(target)({
           type: "fs_diff_commits",
           host: target.host,
           workspace: target.path,
@@ -1357,7 +1378,7 @@ export function useIdeSession(
     const token = branchesRequestRef.current;
     setState((current) => ({ ...current, branchesLoading: true, branchesError: null }));
     try {
-      const response = await getClient().request({
+      const response = await askOf(target)({
         type: "fs_branches",
         host: target.host,
         workspace: target.path,
@@ -1693,13 +1714,11 @@ export function useIdeSession(
     const where = { host: target.host, workspace: target.path };
     const listed = diffSource === "branch" ? diffFiles?.against : undefined;
     const [body, list] = await Promise.all([
-      getClient()
-        .request({ type: "fs_diff", ...where, path: diffPath, against: diff.against })
-        .catch(() => null),
+      askOf(target)({ type: "fs_diff", ...where, path: diffPath, against: diff.against }).catch(
+        () => null,
+      ),
       listed
-        ? getClient()
-            .request({ type: "fs_diff_files", ...where, against: listed })
-            .catch(() => null)
+        ? askOf(target)({ type: "fs_diff_files", ...where, against: listed }).catch(() => null)
         : null,
     ]);
     if (!diffRequestCurrent(token)) return;
@@ -2146,14 +2165,13 @@ export function useIdeSession(
     }
     let cancelled = false;
     setState((current) => ({ ...current, agentLoading: true, agentError: null }));
-    getClient()
-      .request({
-        type: "fs_turn_changes",
-        host: workspace.host,
-        workspace: workspace.path,
-        thread_id: workspace.threadId,
-        turn_id: workspace.turnId,
-      })
+    askOf(workspace)({
+      type: "fs_turn_changes",
+      host: workspace.host,
+      workspace: workspace.path,
+      thread_id: workspace.threadId,
+      turn_id: workspace.turnId,
+    })
       .then((response) => {
         if (cancelled || response.type !== "fs_turn_changes") return;
         setState((current) => ({

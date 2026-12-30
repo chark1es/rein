@@ -89,7 +89,7 @@ import {
 } from "@/features/forge/list/listView";
 import { PrListTools } from "@/features/forge/list/PrListTools";
 import { CloseQuestion, PrRow } from "@/features/forge/list/PrRow";
-import { usePrList } from "@/features/forge/list/usePrList";
+import { type LateRefusal, usePrList } from "@/features/forge/list/usePrList";
 import { useRowActions } from "@/features/forge/list/useRowActions";
 import { useRowIntent } from "@/features/forge/list/useRowIntent";
 import { useOpenSource } from "@/features/forge/openFrom";
@@ -181,7 +181,8 @@ import {
   stateLabel,
   summaryChecksLabel,
 } from "@/features/forge/store";
-import { wasRefused } from "@/features/forge/writeOnce";
+import { useVisit } from "@/features/forge/visit";
+import { WriteUnconfirmedError, wasRefused } from "@/features/forge/writeOnce";
 import { isConflict, NO_MESSAGE, unconfirmedPush } from "@/features/git-actions/chain";
 import { lacksDestination, placeKey, sameRepo } from "@/features/git-actions/logic";
 import { NoDestination } from "@/features/git-actions/NoDestination";
@@ -217,6 +218,7 @@ import { toProtoError } from "@/lib/client/errors";
 import { userSeed } from "@/lib/entities";
 import { formatAge, formatList, formatNumber } from "@/lib/i18n";
 import { formatRelativeTime } from "@/lib/i18n/durations";
+import { joinSentences } from "@/lib/i18n/sentences";
 import { trimMessage } from "@/lib/messageText";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { formDrafts } from "@/lib/sideDrafts";
@@ -715,26 +717,14 @@ function NoRepo({ onSettings }: { onSettings: () => void }) {
 
 /**
  * Accounts, repositories and pull requests are read through the computer in
- * front, so another one starts afresh. So does another daemon that answers at
- * the same address, which has its own host id. A client that was replaced for
- * the same computer (a sign-in, a pairing) keeps the page, with what is typed on
- * it, but nothing the old one read.
+ * front, so another one starts afresh. A client that was replaced for the same
+ * computer (a sign-in, a pairing) keeps the page, with what is typed on it, but
+ * nothing the old one read.
  */
 export function PullRequestsPage() {
-  const front = useApp((state) => state.focus);
   const client = useSyncExternalStore(onClientChange, getClient, getClient);
-  const host = useApp((state) => state.localHostId) ?? null;
-  const [place, setPlace] = useState({ host, visit: 0 });
-  if (host !== null && place.host !== host) {
-    setPlace({ host, visit: place.host === null ? place.visit : place.visit + 1 });
-  }
-  return (
-    <PullRequests
-      key={`${front ?? ""}:${place.visit}`}
-      client={client}
-      memory={prMemory(client, { machine: front, host })}
-    />
-  );
+  const { owner, key } = useVisit(client, false);
+  return <PullRequests key={key} client={client} memory={prMemory(client, owner)} />;
 }
 
 /** Whether the page is still where the app is: only its layout goes away, not the visit. */
@@ -813,11 +803,14 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
         setLoadingAccounts(false);
       })
       .catch((cause: unknown) => {
-        if (cancelled) return;
         if (mayNotRead(cause)) {
-          // This device may not read them any more, so neither what they read.
+          // This device may not read them any more, so neither what they read. Also
+          // when the page was left: another visit would start with it.
           memory.forgetRead();
           memory.access = null;
+        }
+        if (cancelled) return;
+        if (mayNotRead(cause)) {
           setAccess(null);
         } else if (interrupted()) {
           return;
@@ -912,7 +905,13 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     const now = route.machine === null ? getClient() : clientFor(route.machine);
     return { client: now, account: accountId, era: now ? prMemory(now).era : 0 };
   });
-  const onRefused = useLatest(() => {
+  const onRefused = useLatest((late?: LateRefusal) => {
+    if (late) {
+      // What is on screen may be of the same repository. It is all read again, and
+      // says for itself whether it may stay.
+      if (late.memory.forgetLate(late.era, late.account, late.repo)) reload();
+      return;
+    }
     if (repo) store?.forgetRepo(accountId, repo);
     // Not even the row's title, which the open pull request was shown with.
     setOpened((current) => current && { ...current, summary: null });
@@ -929,7 +928,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     round: reloadNonce,
     refusals: era,
     source: () => ({ ...readsWith.current(), subject: repo ? repoKey(repo) : "" }),
-    onRefused: () => onRefused.current(),
+    onRefused: (late) => onRefused.current(late),
     interrupted,
   });
   const listLoading = list.pending !== null;
@@ -1824,7 +1823,7 @@ function PrDetail({
   /** How often access was refused on this page, by whichever read. */
   refusals: number;
   /** The forge refused the account here: nothing it read may stay, anywhere. */
-  onRefused: RefObject<() => void>;
+  onRefused: RefObject<(late?: LateRefusal) => void>;
   /** Gets the pull request as it is shown, for the list's row. */
   seen: RefObject<ForgePrSummary | null>;
   route: PrRoute;
@@ -2062,6 +2061,20 @@ function PrDetail({
     commits: 0,
     diff: 0,
   });
+  /**
+   * One read of `part`. Refused, the kept copy goes as the answer comes, also when
+   * this page was left by then: the next visit would start with it.
+   */
+  const readPart = useCallback(
+    <T,>(part: PrKeptPart, read: Promise<T>): Promise<T> => {
+      const memory = store.current;
+      return read.catch((cause: unknown) => {
+        if (mayNotRead(cause)) memory?.forgetPart(place, part);
+        throw cause;
+      });
+    },
+    [place],
+  );
   /** Whether the answer to a read of `part` that starts now, with `from`, still belongs here. */
   const landsPart = useCallback(
     (part: PrKeptPart, from: ReadSource) => {
@@ -2102,6 +2115,7 @@ function PrDetail({
     detailRead.current += 1;
     const read = detailRead.current;
     const from = stamp();
+    const memory = store.current;
     const known = [...heard.current];
     const current = () => !cancelled && read === detailRead.current && lands(from);
     setLoading(true);
@@ -2150,6 +2164,10 @@ function PrDetail({
         setLoading(false);
       })
       .catch((cause: unknown) => {
+        if (!onScreen.current && memory && mayNotRead(cause)) {
+          onRefused.current({ memory, era: from.era, account: accountId, repo });
+          return;
+        }
         if (!current()) return;
         setError(errorMessage(cause));
         setLoading(false);
@@ -2209,8 +2227,7 @@ function PrDetail({
     const from = stamp();
     const belongs = landsPart("comments", from);
     setCommentsLoading(true);
-    api()
-      .comments(repo, number, accountId)
+    readPart("comments", api().comments(repo, number, accountId))
       .then((page) => {
         if (cancelled || !belongs()) return;
         setTalk({ value: page, read: from });
@@ -2226,7 +2243,7 @@ function PrDetail({
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, commentsNonce, ready, stamp, landsPart, refusePart]);
+  }, [api, repo, number, accountId, commentsNonce, ready, stamp, readPart, landsPart, refusePart]);
 
   useEffect(() => {
     void checksNonce;
@@ -2237,8 +2254,7 @@ function PrDetail({
     const belongs = landsPart("checks", from);
     const current = () => !cancelled && generation === checksGeneration.current && belongs();
     setChecksLoading(true);
-    api()
-      .checks(repo, number, accountId)
+    readPart("checks", api().checks(repo, number, accountId))
       .then((result) => {
         if (!current()) return;
         setRun({ value: result, read: { ...from, head: result.head_sha } });
@@ -2255,7 +2271,19 @@ function PrDetail({
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, checksNonce, ready, stamp, landsPart, refusePart, isOther]);
+  }, [
+    api,
+    repo,
+    number,
+    accountId,
+    checksNonce,
+    ready,
+    stamp,
+    readPart,
+    landsPart,
+    refusePart,
+    isOther,
+  ]);
 
   /** Checks of another commit than the header's say nothing about it. */
   const otherChecks =
@@ -2305,12 +2333,9 @@ function PrDetail({
         let files: ForgeFileDiff[] = [];
         let last: ForgeDiffPage | null = null;
         do {
-          const next: ForgeDiffPage = await reader.getDiff(
-            repo,
-            number,
-            (last?.page ?? 0) + 1,
-            null,
-            accountId,
+          const next: ForgeDiffPage = await readPart(
+            "diff",
+            reader.getDiff(repo, number, (last?.page ?? 0) + 1, null, accountId),
           );
           if (!current()) return;
           files = last ? mergeDiffPages(files, next) : next.files;
@@ -2342,7 +2367,19 @@ function PrDetail({
       }
       setDiffReading(false);
     })();
-  }, [api, repo, number, accountId, diffNonce, ready, codeKey, stamp, landsPart, refusePart]);
+  }, [
+    api,
+    repo,
+    number,
+    accountId,
+    diffNonce,
+    ready,
+    codeKey,
+    stamp,
+    readPart,
+    landsPart,
+    refusePart,
+  ]);
   useEffect(
     () => () => {
       diffRead.current += 1;
@@ -2358,8 +2395,7 @@ function PrDetail({
     const from = stamp();
     const belongs = landsPart("commits", from);
     setCommitsLoading(true);
-    api()
-      .commits(repo, number, accountId)
+    readPart("commits", api().commits(repo, number, accountId))
       .then((commitList) => {
         if (cancelled || !belongs()) return;
         setHistory({ value: commitList, read: from });
@@ -2375,7 +2411,7 @@ function PrDetail({
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, commitsNonce, ready, stamp, landsPart, refusePart]);
+  }, [api, repo, number, accountId, commitsNonce, ready, stamp, readPart, landsPart, refusePart]);
 
   // What the account can do depends on the head, the checks and the rules, so
   // it is read again after anything that may change it.
@@ -2470,8 +2506,7 @@ function PrDetail({
       const read = ++latestRead;
       const from = stamp();
       const belongs = landsPart("checks", from);
-      api()
-        .checks(repo, number, accountId)
+      readPart("checks", api().checks(repo, number, accountId))
         .then((next) => {
           if (!closed && read === latestRead && belongs()) show(next, from);
         })
@@ -2487,7 +2522,19 @@ function PrDetail({
       closed = true;
       stop?.();
     };
-  }, [route.client, api, repo, number, accountId, ownUpdates, stamp, lands, landsPart, refusePart]);
+  }, [
+    route.client,
+    api,
+    repo,
+    number,
+    accountId,
+    ownUpdates,
+    stamp,
+    lands,
+    readPart,
+    landsPart,
+    refusePart,
+  ]);
 
   /** Reads what did not load, for a connection that is back. */
   const readMissing = useLatest(() => {
@@ -2810,11 +2857,13 @@ function PrDetail({
       pushToast({ title: t("toast.rerunStarted"), variant: "success" });
     } catch (cause) {
       if (generation !== checksGeneration.current) return;
+      const refused = wasRefused(cause);
       pushToast({
-        title: t("toast.rerunFailed"),
-        description: cause instanceof Error ? cause.message : String(cause),
+        title: t(refused ? "toast.rerunFailed" : "toast.rerunUnknown"),
+        description: errorMessage(cause),
         variant: "error",
       });
+      if (!refused) setChecksNonce((value) => value + 1);
     } finally {
       endPrWrite(place, "rerun");
     }
@@ -2832,7 +2881,10 @@ function PrDetail({
     const belongs = landsPart("diff", of ?? live());
     setDiffLoading(true);
     try {
-      const next = await api().getDiff(repo, number, diffPage.page + 1, null, accountId);
+      const next = await readPart(
+        "diff",
+        api().getDiff(repo, number, diffPage.page + 1, null, accountId),
+      );
       if (read !== diffRead.current || !belongs()) return;
       if (behind()) {
         setDiffLoading(false);
@@ -2844,11 +2896,8 @@ function PrDetail({
           : before,
       );
     } catch (cause) {
-      const gone = mayNotRead(cause);
-      // Also when this page was left meanwhile.
-      if (gone) store.current?.forgetPart(place, "diff");
       if (read !== diffRead.current || !belongs()) return;
-      if (gone) {
+      if (mayNotRead(cause)) {
         // As when the first page is refused: the pages before it do not stay either.
         refusePart("diff");
         setDiffError(errorMessage(cause));
@@ -3176,6 +3225,10 @@ function PrDetail({
     const go = thread ? press("handConversation") : press("hand");
     if (!go) return;
     if (!beginPrWrite(place, "hand", thread?.thread_id ?? "general")) return;
+    const openThis = (threadId: string) => ({
+      label: t("toast.openThread"),
+      onClick: () => openThread(stableThreadId(threadId, machine)),
+    });
     try {
       const result = await go.api.handToAgent(
         repo,
@@ -3191,19 +3244,32 @@ function PrDetail({
         thread?.thread_id ?? null,
       );
       const here = onScreen.current;
-      const open = () => openThread(stableThreadId(result.thread_id, machine));
+      const action = openThis(result.thread_id);
       pushToast({
         title: t("toast.handed", { number, title: agentThread.title }),
         description: t("toast.handedBody"),
         variant: "success",
-        ...(here ? {} : { action: { label: t("toast.openThread"), onClick: open } }),
+        ...(here ? {} : { action }),
       });
-      if (here) open();
+      if (here) action.onClick();
     } catch (cause) {
+      if (wasRefused(cause)) {
+        pushToast({
+          title: t("toast.handFailed"),
+          description: errorMessage(cause),
+          variant: "error",
+        });
+        return;
+      }
+      // The agent may be at work on it: a second one would start the same again.
       pushToast({
-        title: t("toast.handFailed"),
-        description: cause instanceof Error ? cause.message : String(cause),
+        title: t("toast.handUnknown"),
+        description: joinSentences([
+          cause instanceof WriteUnconfirmedError ? null : errorMessage(cause),
+          t("toast.handUnknownBody"),
+        ]),
         variant: "error",
+        action: openThis(agentThread.thread_id),
       });
     } finally {
       endPrWrite(place, "hand");

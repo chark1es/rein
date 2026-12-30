@@ -227,15 +227,14 @@ export function noteAccepted(computer: MachineKey): void {
  * transport forgets a replaced pairing once more with every handshake.
  */
 export function forgetRefusal(target: string): void {
-  endRefusals((refused) => refused === target && read()[target]?.replaced !== true);
+  endRefusals((refused, refusal) => refused === target && refusal.replaced !== true);
 }
 
 /** Ends the record of each target `gone` picks: its data went another way, or is back. */
-export function endRefusals(gone: (target: string) => boolean): void {
-  if (!Object.keys(read()).some(gone)) return;
-  change((latest) =>
-    Object.fromEntries(Object.entries(latest).filter(([target]) => !gone(target))),
-  );
+export function endRefusals(gone: (target: string, refusal: Refusal) => boolean): void {
+  const isGone = ([target, refusal]: [string, Refusal]) => gone(target, refusal);
+  if (!Object.entries(read()).some(isGone)) return;
+  change((latest) => Object.fromEntries(Object.entries(latest).filter((entry) => !isGone(entry))));
 }
 
 /** Whether what `target` kept has been hidden long enough to delete. */

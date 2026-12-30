@@ -6664,6 +6664,7 @@ impl Journal for SqliteJournal {
     }
 
     async fn upsert_pr_link(&self, link: &PrLinkRecord) -> Result<(), JournalError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO daemon_pr_links
                 (thread_id, account_id, forge, base_url, owner, repo, number, linked_at)
@@ -6679,8 +6680,33 @@ impl Journal for SqliteJournal {
         .bind(&link.repo.repo)
         .bind(i64::from(link.number))
         .bind(link.linked_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await?;
+        // The old grant and any queued final belong to that account,
+        // even if the daemon stops immediately after committing this link.
+        sqlx::query(
+            "DELETE FROM daemon_pr_watches WHERE thread_id=? AND forge=? AND base_url=?
+             AND owner=? AND repo=? AND number=? AND account_id<>?",
+        )
+        .bind(link.thread_id.as_str())
+        .bind(link.repo.forge.slug())
+        .bind(&link.repo.base_url)
+        .bind(&link.repo.owner)
+        .bind(&link.repo.repo)
+        .bind(i64::from(link.number))
+        .bind(&link.account_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "DELETE FROM daemon_pr_finals WHERE thread_id=? AND pr_key=?
+             AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.account_id') END <> ?",
+        )
+        .bind(link.thread_id.as_str())
+        .bind(final_key(&link.repo, link.number)?)
+        .bind(&link.account_id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
         Ok(())
     }
 
@@ -6992,7 +7018,11 @@ impl Journal for SqliteJournal {
         let rows = sqlx::query(
             "SELECT thread_id, account_id, forge, base_url, owner, repo, number,
                     client_id, family, ceiling, watched_at, told
-             FROM daemon_pr_watches ORDER BY watched_at ASC, rowid ASC",
+             FROM daemon_pr_watches w WHERE EXISTS (
+                SELECT 1 FROM daemon_pr_links l WHERE l.thread_id=w.thread_id
+                AND l.forge=w.forge AND l.base_url=w.base_url AND l.owner=w.owner
+                AND l.repo=w.repo AND l.number=w.number AND l.account_id=w.account_id
+             ) ORDER BY watched_at ASC, rowid ASC",
         )
         .fetch_all(&mut *read)
         .await?;
@@ -7011,7 +7041,24 @@ impl Journal for SqliteJournal {
             .await?
         {
             if let Some(watch) = final_watch(&row) {
-                watches.push(watch);
+                // Older versions could commit the link and crash before
+                // saving the new registry. Check the same snapshot as above.
+                let linked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM daemon_pr_links WHERE thread_id=?
+                     AND forge=? AND base_url=? AND owner=? AND repo=? AND number=? AND account_id=?)",
+                )
+                .bind(watch.thread_id.as_str())
+                .bind(watch.repo.forge.slug())
+                .bind(&watch.repo.base_url)
+                .bind(&watch.repo.owner)
+                .bind(&watch.repo.repo)
+                .bind(i64::from(watch.number))
+                .bind(&watch.account_id)
+                .fetch_one(&mut *read)
+                .await?;
+                if linked {
+                    watches.push(watch);
+                }
             } else {
                 tracing::warn!("keeping an unreadable final PR notice offline");
             }
@@ -7922,11 +7969,14 @@ pub(crate) struct ScheduleTuning {
     model: String,
     reasoning_effort: Option<String>,
     fast: Option<bool>,
+    /// Keep a returned slot across a pause, independently of model edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    once_retry: Option<(String, DateTime<Utc>, u32)>,
 }
 
 impl ScheduleTuning {
     fn json_of(task: &ScheduleTask) -> Result<Option<String>, JournalError> {
-        if task.reasoning_effort.is_none() && task.fast.is_none() {
+        if task.reasoning_effort.is_none() && task.fast.is_none() && task.once_retry.is_none() {
             return Ok(None);
         }
         Ok(Some(serde_json::to_string(&Self {
@@ -7935,11 +7985,19 @@ impl ScheduleTuning {
             model: task.model.clone(),
             reasoning_effort: task.reasoning_effort.clone(),
             fast: task.fast,
+            once_retry: task.once_retry.and_then(|(due, failures)| {
+                Some((task.schedule.once_slot(&task.timezone)?, due, failures))
+            }),
         })?))
     }
 
     /// Gives `task` the values, unless it has another model by now.
     fn apply(self, task: &mut ScheduleTask) {
+        if let Some((slot, due, failures)) = self.once_retry
+            && task.schedule.once_slot(&task.timezone).as_ref() == Some(&slot)
+        {
+            task.once_retry = Some((due, failures));
+        }
         if self.harness == task.harness
             && self.agent_id == task.agent_id
             && self.model == task.model
@@ -8113,6 +8171,7 @@ fn schedule_task_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ScheduleTask, 
         webhook_path_set,
         once_consumed,
         once_consumed_slot,
+        once_retry: None,
         next_run_at: next_run_at.and_then(|at| {
             DateTime::parse_from_rfc3339(&at)
                 .ok()
@@ -8530,6 +8589,20 @@ mod tests {
             dispatch: Some((ticket.clone(), after)),
         };
         let snapshot = [watch(7, None), watch(8, Some(after_cursor.into()))];
+        let link = |watch: &StoredPrWatch, account: &str| PrLinkRecord {
+            thread_id: watch.thread_id.clone(),
+            account_id: account.to_owned(),
+            repo: watch.repo.clone(),
+            number: watch.number,
+            linked_at: Utc::now(),
+            outcome: None,
+        };
+        for watch in &snapshot {
+            journal
+                .upsert_pr_link(&link(watch, "account"))
+                .await
+                .unwrap();
+        }
         journal.replace_pr_watches(&snapshot).await.unwrap();
         let mut tx = journal.pool.begin().await.unwrap();
         insert_send_receipt_on(&mut tx, &thread, &receipt)
@@ -8574,6 +8647,31 @@ mod tests {
                     .is_err()
             );
         }
+        // Simulate an interruption on an older daemon between changing the
+        // account and saving its watches. Neither kind of row is authorized.
+        sqlx::query("UPDATE daemon_pr_links SET account_id='other'")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        assert!(journal.pr_watches().await.unwrap().is_empty());
+        for watch in &snapshot {
+            journal
+                .upsert_pr_link(&link(watch, "account"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(journal.pr_watches().await.unwrap().len(), 2);
+        // Changing the link alone must retire both kinds durably, even if
+        // the person switches back before another snapshot is written.
+        for watch in &snapshot {
+            journal.upsert_pr_link(&link(watch, "other")).await.unwrap();
+            journal
+                .upsert_pr_link(&link(watch, "account"))
+                .await
+                .unwrap();
+        }
+        assert!(journal.pr_watches().await.unwrap().is_empty());
+        journal.replace_pr_watches(&snapshot).await.unwrap();
         sqlx::query("UPDATE daemon_pr_finals SET payload='{'")
             .execute(&journal.pool)
             .await
@@ -11207,6 +11305,7 @@ mod tests {
             webhook_path_set: false,
             once_consumed: false,
             once_consumed_slot: None,
+            once_retry: None,
             next_run_at: None,
             last_run: None,
             created_at: at,

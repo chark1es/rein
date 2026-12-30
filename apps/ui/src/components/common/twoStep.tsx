@@ -11,12 +11,9 @@ import {
 } from "react";
 
 import { focusPlace } from "@/lib/focus";
+import { SECOND_PRESS_MS } from "@/lib/secondPress";
 
-/**
- * How long nobody may press before the second press counts. Longer than a
- * double click or a double tap; every press inside it starts it again.
- */
-export const SECOND_PRESS_MS = 600;
+export { SECOND_PRESS_MS };
 
 /**
  * A button that asks for a second press in the same place, for what cannot be

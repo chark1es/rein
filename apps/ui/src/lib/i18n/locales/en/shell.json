@@ -15,6 +15,8 @@
     "noHostYet": "No host yet? <pair>Pair a device</pair> or run <code>{{command}}</code> on the machine.",
     "failed": "Couldn't start the thread on {{host}}.",
     "nothingRunning": "Nothing is running.",
+    "unknown": "The thread may have started on {{host}}.",
+    "unknownHint": "That computer went back to an earlier state and no longer knows. Your draft is still here: look at its threads before you start it again.",
     "stillStarting": "Still starting on {{host}}.",
     "stillStartingHint": "Getting the branch can take a few minutes. The thread opens here when it's ready; there's no need to start it again.",
     "stillStartingOfflineHint": "The connection dropped while it started. rein asks the server again when it reconnects; there's no need to start it again.",
@@ -97,7 +99,9 @@
     "answerFailed": "Couldn't answer that approval.",
     "callBlocked": "The call stays blocked.",
     "answerUnclear": "Your answer may not have arrived.",
-    "answerUnclearHint": "If the request is still here, answer it again."
+    "answerUnclearHint": "If the request is still here, answer it again.",
+    "answerOver": "That request is no longer waiting.",
+    "answerOverHint": "It was answered on another device, or it ran out."
   },
   "skills": {
     "folderKept": "{{name}} is under Moved aside",
@@ -734,7 +738,9 @@
     "unread": {
       "title": "A message kept on this device can’t be read.",
       "behind": "It stays here, and rein tries to read it again the next time it opens. What was waiting after it in the same thread was not sent, so nothing goes out of order: Retry sends it.",
-      "alone": "It stays here. rein tries again the next time it opens."
+      "alone": "It stays here. rein tries again the next time it opens.",
+      "unknown": "Messages kept on this device can’t be read.",
+      "unknownHint": "If any were waiting, they stay here. rein tries again the next time it opens."
     },
     "notSent": {
       "title": "A reply wasn’t sent.",

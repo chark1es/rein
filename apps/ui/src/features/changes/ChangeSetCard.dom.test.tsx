@@ -7,7 +7,14 @@ import type { ClientRequest, FsTurnFile } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 
-const daemon = vi.hoisted(() => ({ asked: 0, fails: false, line: "first line", working: false }));
+const daemon = vi.hoisted(() => ({
+  asked: 0,
+  fails: false,
+  line: "first line",
+  working: false,
+  /** The version a diff says it was made from; none from an older daemon. */
+  etag: null as string | null,
+}));
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector({}),
@@ -17,6 +24,7 @@ vi.mock("@/lib/store/appStore", () => ({
     logs: { t: { turns: [{ id: "turn_2", status: daemon.working ? "running" : "completed" }] } },
   }),
   getClient: () => ({
+    diffEtagsSupported: daemon.etag !== null,
     request: async (request: ClientRequest & { path: string }) => {
       daemon.asked += 1;
       if (daemon.fails) throw new Error("offline");
@@ -31,6 +39,7 @@ vi.mock("@/lib/store/appStore", () => ({
           binary: false,
           too_large: false,
           note: null,
+          ...(daemon.etag === null ? {} : { after_etag: daemon.etag }),
         },
       };
     },
@@ -65,7 +74,13 @@ function turn(count = 1): StreamTurn {
 
 beforeEach(() => {
   forgetTurnDiffs();
-  Object.assign(daemon, { asked: 0, fails: false, line: "first line", working: false });
+  Object.assign(daemon, {
+    asked: 0,
+    fails: false,
+    line: "first line",
+    working: false,
+    etag: null,
+  });
 });
 afterEach(cleanup);
 
@@ -91,6 +106,23 @@ describe("the change-set card", () => {
     render(<ChangeSetCard turn={turn()} summary={summary} />);
     expect(screen.getByText("half way")).toBeTruthy();
     await screen.findByText("first line");
+    expect(daemon.asked).toBe(2);
+  });
+
+  it("reads again behind a diff of a later version of its file", async () => {
+    // A later turn, long over, changed what this one had left.
+    Object.assign(daemon, { etag: "of a later turn", line: "changed since" });
+    render(<ChangeSetCard turn={turn()} summary={summary} />);
+    await screen.findByText("changed since");
+    cleanup();
+    Object.assign(daemon, { etag: "e0", line: "first line" });
+    render(<ChangeSetCard turn={turn()} summary={summary} />);
+    await screen.findByText("first line");
+    expect(daemon.asked).toBe(2);
+    cleanup();
+    // This one is what the turn left: it needs no other read.
+    render(<ChangeSetCard turn={turn()} summary={summary} />);
+    expect(screen.getByText("first line")).toBeTruthy();
     expect(daemon.asked).toBe(2);
   });
 

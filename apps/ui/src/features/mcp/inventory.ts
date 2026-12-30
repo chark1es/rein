@@ -15,7 +15,14 @@ import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { answerOf, getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
+import {
+  answerOf,
+  clientFor,
+  getClient,
+  getState,
+  onClientChange,
+  pushToast,
+} from "@/lib/store/appStore";
 
 export type McpState = {
   servers: McpServerView[];
@@ -160,10 +167,23 @@ function sortApprovals(approvals: McpShareApproval[]): McpShareApproval[] {
   });
 }
 
-/** Approvals that have not already expired locally. */
+/**
+ * This device's `clientMs` on the clock of the computer in front, which stamps
+ * when a request runs out: with another clock, a fresh one would look over.
+ */
+export function hubNow(clientMs: number = Date.now()): number {
+  try {
+    return clientFor(getState().focus)?.toDaemonClock?.(clientMs) ?? clientMs;
+  } catch {
+    // No client yet, so no other clock.
+    return clientMs;
+  }
+}
+
+/** Approvals that have not run out yet; `now` by their own computer's clock. */
 export function pendingMcpApprovals(
   approvals: McpShareApproval[] = state.approvals,
-  now: number = Date.now(),
+  now: number = hubNow(),
 ): McpShareApproval[] {
   return approvals.filter((approval) => {
     const expires = Date.parse(approval.expires_at);
@@ -284,9 +304,12 @@ export async function respondMcpApproval(
     return true;
   } catch (error) {
     const proto = toProtoError(error);
+    // The computer does not know it any more: answered on another device, which
+    // may have approved it, or run out.
+    const isOver = proto.code === "not_found" || answer.settled;
     // Restored only while the same computer is in front: its cards are not
     // another computer's to show.
-    if (asked && !answer.settled && pendingMcpApprovals([asked]).length > 0) {
+    if (asked && !isOver && pendingMcpApprovals([asked]).length > 0) {
       const others = state.approvals.filter((approval) => approval.approval_id !== approvalId);
       hub.set({ approvals: sortApprovals([...others, asked]) });
     }
@@ -297,6 +320,15 @@ export async function respondMcpApproval(
         description: i18n.t("shell:mcp.answerUnclearHint"),
         variant: "info",
       });
+      return false;
+    }
+    if (isOver) {
+      pushToast({
+        title: i18n.t("shell:mcp.answerOver"),
+        description: i18n.t("shell:mcp.answerOverHint"),
+        variant: "info",
+      });
+      if (hub.inFront()) void loadMcpApprovals();
       return false;
     }
     pushToast({

@@ -68,9 +68,9 @@ export type DictationFailure =
   /**
    * The host could not transcribe; its own words say why. `recording` is
    * what was recorded, kept so it can be sent again (Try again) without
-   * recording it again, only for a failure that may pass (a timeout, a lost
-   * connection, a provider or server error); `null` when sending it again
-   * cannot help (it was empty, too large, or the settings or key are wrong).
+   * recording it again. A timeout, lost connection, provider error or
+   * settings conflict can be retried. The recording is `null` when another
+   * attempt cannot help, for example if the audio was empty or too large.
    */
   | {
       kind: "host";

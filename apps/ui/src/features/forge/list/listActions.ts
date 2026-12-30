@@ -71,7 +71,12 @@ export async function actFromRow(
     let head = pr.head_sha;
     // The daemon takes only a full commit id, and some lists have none.
     if (!head || !FULL_SHA.test(head)) {
-      const now = await go.api.prLifecycle(pr.repo, pr.number, accountId);
+      const now = await go.api
+        .prLifecycle(pr.repo, pr.number, accountId)
+        .catch((cause: unknown) => {
+          // Only looked up: whatever went wrong, nothing was asked for yet.
+          throw new NotSentError(cause instanceof Error ? cause.message : String(cause), { cause });
+        });
       go = press();
       if (!go) throw refuse("notReadYet");
       if ((head && !sameCommit(head, now.head_sha)) || !now.actions.includes(action)) {

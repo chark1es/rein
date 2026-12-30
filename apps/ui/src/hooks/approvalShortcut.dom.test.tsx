@@ -212,6 +212,24 @@ describe("the approve and deny shortcuts", () => {
     expect(answerApproval).toHaveBeenCalledExactlyOnceWith("t1", "ap", "approve");
   });
 
+  it("approve no plan with a table that goes on past its side, whatever was seen below", () => {
+    seed(item("plan"));
+    render(<Page />);
+    const table = document.createElement("div");
+    table.style.overflowX = "auto";
+    const wide = (width: number) => {
+      Object.defineProperty(table, "scrollWidth", { configurable: true, value: width });
+      Object.defineProperty(table, "clientWidth", { configurable: true, value: 300 });
+    };
+    wide(900);
+    document.querySelector("[data-approval-asks]")?.append(table);
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+    wide(300);
+    press(approve);
+    expect(answerApproval).toHaveBeenCalledExactlyOnceWith("t1", "ap", "approve");
+  });
+
   it("take no line for read that never showed, whatever the box became since", () => {
     seed(item("command"));
     render(<Page />);
@@ -508,4 +526,25 @@ it("answers from a thread that was only opened, whose caret rein put in the box"
   expect(document.activeElement).toBe(document.body);
   press(approve);
   expect(answerApproval).toHaveBeenCalledExactlyOnceWith("t1", "ap", "approve");
+});
+
+// Last in the file: the chords remember the time it pretends to be.
+it("the chords answer no second request with the second of two quick presses", () => {
+  const now = vi.spyOn(performance, "now");
+  try {
+    const at = performance.now() + 60_000;
+    now.mockReturnValue(at);
+    seed({ ...item("command"), approvalId: "quick_1" });
+    render(<Page />);
+    press(approve);
+    seed({ ...item("command"), approvalId: "quick_2" });
+    now.mockReturnValue(at + 200);
+    press(approve);
+    expect(answerApproval.mock.calls).toEqual([["t1", "quick_1", "approve"]]);
+    now.mockReturnValue(at + 900);
+    press(approve);
+    expect(answerApproval).toHaveBeenLastCalledWith("t1", "quick_2", "approve");
+  } finally {
+    now.mockRestore();
+  }
 });

@@ -663,11 +663,18 @@ describe("thread group writes across computers (ADR-145)", () => {
     store.upsertThreadOn(store.getState().focus, thread("t_b", "host_desk"));
     let answer: (value: unknown) => void = () => undefined;
     fake.overrides.local = (body) =>
-      body.type === "set_thread_group" && body.thread_id === "t_a"
-        ? new Promise((resolve) => {
-            answer = resolve;
-          })
-        : undefined;
+      body.type === "get_thread"
+        ? {
+            type: "thread",
+            summary: thread("t_b", "host_desk", member(T1)),
+            events: [],
+            next_seq: 1,
+          }
+        : body.type === "set_thread_group" && body.thread_id === "t_a"
+          ? new Promise((resolve) => {
+              answer = resolve;
+            })
+          : undefined;
     const joining = groups.setThreadsGroup(["t_a", "t_b"], {
       id: "g1",
       name: "Beta",
@@ -678,11 +685,75 @@ describe("thread group writes across computers (ADR-145)", () => {
     expect(sent("local", "set_thread_group")).toHaveLength(1);
     answer({ type: "ack" });
     await Promise.all([joining, leaving]);
-    const forB = sent("local", "set_thread_group").filter((body) => body.thread_id === "t_b");
-    expect(forB.map((body) => (body.group as { id: string } | null)?.id ?? null)).toEqual([
-      "g1",
-      null,
+    const forB = clientNamed("local").requests.filter(
+      (body) =>
+        body.thread_id === "t_b" || (body.thread_ids as string[] | undefined)?.includes("t_b"),
+    );
+    expect(forB.map((body) => body.type)).toEqual([
+      "set_thread_group",
+      "get_thread",
+      "ungroup_threads",
     ]);
+  });
+
+  describe("taking one thread out of its group", () => {
+    const elsewhere = { group: { id: "g2", name: "Gamma", named_at: T0, joined_at: T1 } };
+    const removals = () =>
+      clientNamed("local").requests.filter(
+        (body) =>
+          body.type === "ungroup_threads" ||
+          (body.type === "set_thread_group" && body.group === null),
+      );
+
+    it("names the group it showed and its own join, so no other group loses it", async () => {
+      expect(await groups.setThreadsGroup(["t_desk"], null)).toBe(true);
+      expect(removals()).toEqual([
+        { type: "ungroup_threads", group_id: "g1", joined_before: T2, thread_ids: ["t_desk"] },
+      ]);
+    });
+
+    it("looks right before it asks an older daemon, which cannot be told the group", async () => {
+      const front = store.getState().focus;
+      store.patchMachine(front, () => ({ ungroupMembers: false }));
+      let pinned: (value: unknown) => void = () => undefined;
+      fake.overrides.local = (body) => {
+        if (body.type === "get_thread") {
+          const summary = thread("t_desk", "host_desk", elsewhere);
+          return { type: "thread", summary, events: [], next_seq: 1 };
+        }
+        return body.type === "pin_thread"
+          ? new Promise((resolve) => {
+              pinned = resolve;
+            })
+          : undefined;
+      };
+      const pinning = store.pinThread("t_desk");
+      const leaving = groups.setThreadsGroup(["t_desk"], null);
+      // It waits behind the pin, and another device moves the thread.
+      store.upsertThreadOn(front, thread("t_desk", "host_desk", elsewhere));
+      pinned({ type: "ack" });
+      await Promise.all([pinning, leaving]);
+      expect(removals()).toEqual([]);
+      expect(groups.groupOfRow("t_desk")).toBe("g2");
+      // Still in the group it shows, it goes as before.
+      expect(await groups.setThreadsGroup(["t_desk"], null)).toBe(true);
+      expect(removals()).toEqual([{ type: "set_thread_group", thread_id: "t_desk", group: null }]);
+    });
+
+    it("leaves it in the group it had when the join before it was refused", async () => {
+      store.upsertThreadOn(store.getState().focus, thread("t_gamma", "host_desk", elsewhere));
+      fake.overrides.local = (body) => {
+        if (body.type === "set_thread_group") throw new Error("no such group");
+        if (body.type !== "get_thread") return undefined;
+        const summary = thread("t_gamma", "host_desk", elsewhere);
+        return { type: "thread", summary, events: [], next_seq: 1 };
+      };
+      const joining = groups.setThreadsGroup(["t_gamma"], { id: "g1", name: "Beta", named_at: T0 });
+      const leaving = groups.setThreadsGroup(["t_gamma"], null);
+      expect(await joining).toBe(false);
+      expect(await leaving).toBe(true);
+      expect(removals()).toEqual([]);
+    });
   });
 
   it("never retries a group's failed pin over an unpin pressed after it", async () => {

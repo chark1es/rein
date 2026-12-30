@@ -28,11 +28,15 @@ impl HeadCache {
         file: &Candidate,
         read: impl FnOnce() -> Result<Peek, SkipReason>,
     ) -> Result<Peek, SkipReason> {
-        {
+        let cached = {
             let entries = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(head) = entries.previews.get(file) {
-                return Ok(head.clone());
+            entries.previews.get(file).cloned()
+        };
+        if let Some(head) = cached {
+            if head.cwd.is_dir() {
+                return Ok(head);
             }
+            self.forget(file);
         }
         #[cfg(test)]
         {
@@ -44,7 +48,9 @@ impl HeadCache {
             + head.cwd.as_os_str().len()
             + head.session_id.as_ref().map_or(0, String::len)
             + head.first_prompt.as_ref().map_or(0, String::len);
-        if bytes <= MAX_ENTRY_BYTES
+        // A missing first folder can return without the transcript changing.
+        if head.first_missing.is_none()
+            && bytes <= MAX_ENTRY_BYTES
             && std::fs::metadata(&file.path).is_ok_and(|meta| {
                 meta.len() == file.size
                     && meta

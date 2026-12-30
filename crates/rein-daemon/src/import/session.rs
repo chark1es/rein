@@ -170,6 +170,9 @@ impl Lookup {
             if located.key != project_key {
                 continue;
             }
+            if located.peek.first_missing.is_some() {
+                warnings.push(FOLDER_WARNING.to_owned());
+            }
             let project = SessionProject {
                 key: located.key.clone(),
                 name: located.name.clone(),

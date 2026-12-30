@@ -57,7 +57,12 @@ export function PrRow({
       ) : null}
       {mark?.state === "failed" ? (
         <div className="q-pr-item-note q-danger" role="alert">
-          <span>{t("rows.failed", { number: pr.number, message: mark.message })}</span>
+          <span>
+            {t(mark.unknown ? "rows.unknown" : "rows.failed", {
+              number: pr.number,
+              message: mark.message,
+            })}
+          </span>
           <button type="button" className="q-link" onClick={() => actions.clearMark(pr)}>
             {t("rows.dismiss")}
           </button>

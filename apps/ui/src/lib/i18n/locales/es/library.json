@@ -435,6 +435,7 @@
       "fixing": "Arreglando…",
       "twins": "{{names}} tienen los mismos archivos con nombres distintos."
     },
+    "onComputer": "En {{computer}}.",
     "addFailed": "No se pudo añadir esa skill.",
     "checkSkillFile": "Comprueba que SKILL.md existe y que la ruta se puede leer.",
     "updateFailed": "No se pudo actualizar la skill.",

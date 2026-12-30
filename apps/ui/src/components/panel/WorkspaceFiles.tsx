@@ -46,6 +46,7 @@ import {
   onAppEvent,
   onConnectionReady,
   openInIde,
+  pushToast,
   useApp,
 } from "@/lib/store/appStore";
 import { dropWithOwner, isRetired, ownedKey, pageOwner } from "@/lib/store/pageOwner";
@@ -527,9 +528,12 @@ function WorkspaceTree({
     // Every folder is read again on a reconnect, below.
     () => undefined,
   );
-  /** `quiet`: the tree stays on screen when the folder cannot be read. */
+  /**
+   * `quiet`: the tree stays on screen when the folder cannot be read. Answers why it
+   * could not, while anybody still waits for it.
+   */
   const load = useCallback(
-    async (path: string, quiet = false) => {
+    async (path: string, quiet = false): Promise<ProtoError | null> => {
       const started = generation.current;
       const asked = pending.current;
       asked.add(path);
@@ -548,13 +552,13 @@ function WorkspaceTree({
           path,
           ...(wait ? { listing_id: wait.id } : {}),
         });
-        if (started !== generation.current || response.type !== "fs_listing") return;
+        if (started !== generation.current || response.type !== "fs_listing") return null;
         if (!wait) {
           confirmed(path);
           put(path, response.listing);
         }
         // A newer listing of this folder is on its way, or already here.
-        else if (awaited.current.get(path) !== wait) return;
+        else if (awaited.current.get(path) !== wait) return null;
         else if (wait.early) {
           awaited.current.delete(path);
           confirmed(path);
@@ -568,8 +572,9 @@ function WorkspaceTree({
           if (before.length > 0) fade(path);
         }
         setError(null);
+        return null;
       } catch (cause) {
-        if (started !== generation.current) return;
+        if (started !== generation.current) return null;
         if (wait && awaited.current.get(path) === wait) {
           // The rows of the listing before stay, so its badges are awaited again.
           if (earlier) awaited.current.set(path, earlier);
@@ -585,6 +590,7 @@ function WorkspaceTree({
           setListings((current) => without(current));
           setExpanded((current) => without(current));
         }
+        return failure;
       } finally {
         asked.delete(path);
         if (started === generation.current && !quiet) setLoading(false);
@@ -862,7 +868,16 @@ function WorkspaceTree({
               );
             }}
             loadChildren={async (value) => {
-              if (value !== ROOT && !listingsRef.current[value]) await load(value);
+              if (value === ROOT || listingsRef.current[value]) return;
+              const failure = await load(value, true);
+              if (!failure) return;
+              pushToast({
+                title: t("workspace.folderFailed", { path: value }),
+                description: failure.message,
+                variant: "error",
+              });
+              // It stays closed, and the next press asks again.
+              throw failure;
             }}
             onAction={(value) => {
               if (matches && finds ? value !== ROOT : known.get(value)?.kind === "file") {

@@ -74,18 +74,16 @@ struct RolloutHeader {
 pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     let mut records = RecordReader::new(head.open(path)?);
     let mut budget = RecordBudget::default();
-    let mut cwd: Option<PathBuf> = None;
+    let mut cwd = super::HeadFolder::default();
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
     let mut first_prompt: Option<String> = None;
-    while budget.need_head(has_visible) || session_id.is_none() {
+    while budget.need_head(has_visible) || session_id.is_none() || cwd.usable.is_none() {
         let Some(record) = budget.next::<TranscriptRecord>(&mut records)? else {
             break;
         };
-        if cwd.is_none()
-            && let Some(value) = record.cwd()
-        {
-            cwd = Some(PathBuf::from(value));
+        if let Some(value) = record.cwd() {
+            cwd.observe(value);
         }
         if session_id.is_none() {
             session_id = record.session_id();
@@ -106,13 +104,14 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
         if first_prompt.is_none() {
             first_prompt = record.prompt_title();
         }
-        if cwd.is_some() && session_id.is_some() && first_prompt.is_some() {
+        if cwd.usable.is_some() && session_id.is_some() && first_prompt.is_some() {
             break;
         }
     }
-    let cwd = cwd.ok_or(SkipReason::NoWorkingDirectory)?;
+    let (cwd, first_missing) = cwd.finish()?;
     Ok(Peek {
         cwd,
+        first_missing,
         named_session: session_id.is_some(),
         session_id,
         has_visible,

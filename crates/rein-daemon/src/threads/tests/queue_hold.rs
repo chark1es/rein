@@ -263,7 +263,10 @@ async fn a_task_rechecks_the_agent_after_waiting_for_the_switch_gate() {
     assert!(futures::poll!(&mut send).is_pending());
     handle.lock().await.meta.agent_id = Some("replacement".into());
     drop(switching);
-    assert!(matches!(send.await, Err(ManagerError::Conflict(_))));
+    assert!(matches!(
+        send.await,
+        Err(ManagerError::ScheduledProviderChanged)
+    ));
     assert_eq!(prompts.get().len(), 1);
     manager.shutdown().await;
 }

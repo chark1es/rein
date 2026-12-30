@@ -407,6 +407,7 @@
       "fixing": "Fixing…",
       "twins": "{{names}} have the same files under different names."
     },
+    "onComputer": "On {{computer}}.",
     "addFailed": "Couldn't add that skill.",
     "checkSkillFile": "Check SKILL.md exists and the path is readable.",
     "updateFailed": "Couldn't update the skill.",

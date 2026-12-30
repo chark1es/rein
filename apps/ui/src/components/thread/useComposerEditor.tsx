@@ -54,6 +54,7 @@ import {
 import {
   addReference,
   type ComposerReference,
+  newChip,
   REFERENCE_THREAD_EVENT,
   type ReferenceThreadDetail,
   removeReference,
@@ -617,7 +618,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const addReferences = useCallback((added: ComposerReference[]) => {
     const current = latest.current;
     let next = [...(current.storedReferences?.() ?? current.references)];
-    for (const reference of added) next = addReference(next, reference);
+    for (const reference of added) next = addReference(next, newChip(reference));
     current.onReferencesChange(next);
   }, []);
 

@@ -5,8 +5,10 @@ import type { ThreadSummary } from "@/gen";
 import {
   addReference,
   type ComposerReference,
+  chipKey,
   MAX_REFERENCES,
   mergeReferences,
+  newChip,
   parseReferences,
   readReferences,
   referenceMemorySizes,
@@ -230,6 +232,28 @@ describe("chips with the draft", () => {
     expect(window.localStorage.getItem(key)).toBe(
       replaced ? theirs : JSON.stringify([threadRef, prRef]),
     );
+  });
+
+  it("are other chips each time the same reference is added", () => {
+    const [one, two] = [newChip(prRef), newChip(prRef)];
+    expect(chipKey(one)).not.toBe(chipKey(two));
+    expect(addReference([one], two)).toEqual([one]);
+    // Also after a reload.
+    expect(chipKey(parseReferences(JSON.stringify([one]))[0] ?? two)).toBe(chipKey(one));
+  });
+
+  it("do not keep the page for a list that another window has and no box here shows", () => {
+    const key = referencesKey("new-thread", "h", "~/changed-there");
+    writeReferences(key, [threadRef]);
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    writeReferences(key, [threadRef, prRef]);
+    expect(isBusy()).toBe(true);
+    full.mockRestore();
+    window.localStorage.setItem(key, JSON.stringify([prRef]));
+    expect(isBusy()).toBe(false);
+    expect(readReferences(key)).toEqual([prRef]);
   });
 
   it("merge a list back without duplicates, up to the limit", () => {

@@ -28,6 +28,8 @@ const mock = vi.hoisted(() => ({
   named: false,
   /** What the next lists say, while the files are another version already. */
   listed: null as Record<string, string> | null,
+  /** The file that is over the read limit now, so its working side is missing. */
+  large: null as string | null,
   /** Makes the next requests of this type fail. */
   fail: null as string | null,
   ready: new Set<() => void>(),
@@ -89,7 +91,8 @@ vi.mock("@/lib/store/appStore", () => {
         return { type: "fs_written", result: { path, conflict: null } };
       }
       const after = `${path} at ${mock.etags[path]}\n`;
-      const name = mock.named ? { after_etag: mock.etags[path] } : {};
+      const isLarge = mock.large === path;
+      const name = mock.named && !isLarge ? { after_etag: mock.etags[path] } : {};
       await mock.hold;
       return {
         type: "fs_diff",
@@ -98,9 +101,9 @@ vi.mock("@/lib/store/appStore", () => {
           against: (request as { against: unknown }).against,
           label: "HEAD",
           before: "",
-          after,
+          after: isLarge ? null : after,
           binary: false,
-          too_large: false,
+          too_large: isLarge,
           note: null,
           ...name,
         },
@@ -142,6 +145,7 @@ beforeEach(() => {
   mock.holdList = null;
   mock.fail = null;
   mock.named = false;
+  mock.large = null;
   mock.listed = null;
   Object.assign(turn(), { items: [], status: "completed", changes: null });
 });
@@ -540,6 +544,40 @@ describe("a list that is behind", () => {
   });
 });
 
+describe("a file that is too large to show", () => {
+  it.each([true, false])("is never reverted from here (versions named: %s)", async (named) => {
+    mock.named = named;
+    mock.large = "b.ts";
+    vi.useFakeTimers();
+    const { result } = renderHook(() => usePanelChanges(thread, "all"));
+    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS * 10));
+    expect(result.current.diffs["b.ts"]?.too_large).toBe(true);
+    expect([...result.current.moved]).toEqual(["b.ts"]);
+    expect(result.current.planRevert("b.ts")).toBeNull();
+    expect(result.current.planRevert()?.files.map(({ path }) => path)).toEqual(["a.ts", "c.ts"]);
+    // Nothing better will come, so neither is asked for again.
+    expect(listRequests()).toBe(1);
+    expect(diffRequests()).toEqual(["a.ts", "b.ts", "c.ts"]);
+  });
+});
+
+it("reads the files that neared the view last before those that wait since longer", async () => {
+  const paths = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts"];
+  mock.etags = Object.fromEntries(paths.map((path) => [path, "1"]));
+  let answer: () => void = () => undefined;
+  mock.hold = new Promise((resolve) => {
+    answer = resolve;
+  });
+  const { result } = renderHook(() => usePanelChanges(thread, "near"));
+  await waitFor(() => expect(result.current.changes?.files).toHaveLength(7));
+  act(() => result.current.showNear(paths.slice(0, 6)));
+  await waitFor(() => expect(diffRequests()).toEqual(paths.slice(0, 4)));
+  act(() => result.current.showNear(["g.ts"]));
+  await waitFor(() => expect(diffRequests()).toEqual([...paths.slice(0, 4), "g.ts"]));
+  await act(async () => answer());
+  await waitFor(() => expect(Object.keys(result.current.diffs)).toHaveLength(7));
+});
+
 describe("Revert with a daemon that names the version of a diff", () => {
   const file = (etag: string) => ({ path: "b.ts", before_etag: "x", after_etag: etag });
   const cached = (name: { after_etag?: string }) => {
@@ -581,6 +619,29 @@ describe("Revert with a daemon that names the version of a diff", () => {
     mock.listed = null;
     await waitFor(() => expect(result.current.moved.size).toBe(0), { timeout: REFRESH_MS * 3 });
     expect(result.current.planRevert("b.ts")?.files[0]?.after_etag).toBe("2");
+  });
+
+  it("reads a file again that came back to the version it was read at first", async () => {
+    mock.named = true;
+    const { result } = await shown();
+    const reconnected = () =>
+      act(() => {
+        for (const listener of mock.ready) listener();
+      });
+    // The list says 2, and by the time of the diff the file is at 3.
+    mock.listed = { ...mock.etags, "b.ts": "2" };
+    mock.etags["b.ts"] = "3";
+    reconnected();
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 3\n"));
+    expect(result.current.moved.has("b.ts")).toBe(true);
+    mock.listed = null;
+    mock.etags["b.ts"] = "1";
+    reconnected();
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 1\n"), {
+      timeout: REFRESH_MS * 2,
+    });
+    await waitFor(() => expect(result.current.moved.size).toBe(0));
+    expect(result.current.planRevert("b.ts")?.files[0]?.after_etag).toBe("1");
   });
 
   it("asks once for a list that goes on naming another version", async () => {

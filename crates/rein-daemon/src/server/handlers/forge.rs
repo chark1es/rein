@@ -266,8 +266,6 @@ pub(crate) fn independent_read(request: &ClientRequest) -> bool {
             | ClientRequest::JiraListIssueTypes { .. }
             | ClientRequest::JiraListIssues { .. }
             | ClientRequest::JiraGetIssue { .. }
-            | ClientRequest::ListThreadPullRequests { .. }
-            | ClientRequest::ListThreadIssues { .. }
             | ClientRequest::ForgeDetectRepo { .. }
             | ClientRequest::ForgePrActions { .. }
             | ClientRequest::ForgeListPrs { .. }
@@ -385,12 +383,13 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
             .ok_or_else(changed)
     };
     match request {
-        ListThreadPullRequests { .. } | ListThreadIssues { .. } => {
-            Ok(Account::Links(std::sync::Arc::new(LinkAccounts::snapshot(
-                state,
-                matches!(request, ListThreadIssues { .. }),
-            ))))
-        }
+        ListThreadPullRequests { .. }
+        | ListThreadIssues { .. }
+        | WatchPullRequest { .. }
+        | LinkIssue { .. } => Ok(Account::Links(std::sync::Arc::new(LinkAccounts::snapshot(
+            state,
+            matches!(request, ListThreadIssues { .. } | LinkIssue { .. }),
+        )))),
         ForgeOpenPr { repo: None, .. } => Ok(Account::Inferred(Default::default())),
         ForgeOpenPr {
             repo: Some(repo), ..
@@ -399,20 +398,24 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
             .account_for(None, repo)
             .map(Account::Forge)
             .map_err(ForgeServiceError::into_proto),
-        LinearListTeams { account_id } | LinearGetIssue { account_id, .. } => {
-            Ok(Account::Linear(linear(account_id)?, None))
-        }
-        LinearListIssues { project_id, .. } => {
+        LinearListTeams { account_id }
+        | LinearGetIssue { account_id, .. }
+        | LinearCommentIssue { account_id, .. } => Ok(Account::Linear(linear(account_id)?, None)),
+        LinearListIssues { project_id, .. } | LinearCreateIssue { project_id, .. } => {
             let project = state
                 .linear
                 .mapping(project_id)
                 .map_err(ForgeServiceError::into_proto)?;
             Ok(Account::Linear(linear(&project.account_id)?, Some(project)))
         }
-        JiraListProjects { account_id } | JiraGetIssue { account_id, .. } => {
-            Ok(Account::Jira(jira(account_id)?, None))
-        }
-        JiraListIssueTypes { project_id } | JiraListIssues { project_id, .. } => {
+        JiraListProjects { account_id }
+        | JiraGetIssue { account_id, .. }
+        | JiraUpdateIssue { account_id, .. }
+        | JiraTransitionIssue { account_id, .. }
+        | JiraCommentIssue { account_id, .. } => Ok(Account::Jira(jira(account_id)?, None)),
+        JiraListIssueTypes { project_id }
+        | JiraListIssues { project_id, .. }
+        | JiraCreateIssue { project_id, .. } => {
             let project = state
                 .jira
                 .binding(project_id)
@@ -426,6 +429,21 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
             account_id, repo, ..
         }
         | ForgeCommentIssue {
+            account_id, repo, ..
+        }
+        | ForgeRerunChecks {
+            account_id, repo, ..
+        }
+        | ForgeHandPrToAgent {
+            account_id, repo, ..
+        }
+        | LinkPullRequest {
+            account_id, repo, ..
+        }
+        | ForgeCreateIssue {
+            account_id, repo, ..
+        }
+        | ForgeUpdateIssue {
             account_id, repo, ..
         }
         | ForgeGetPrLifecycle {
@@ -516,6 +534,16 @@ pub(crate) async fn read(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
+        ClientRequest::ListPrThreads { repo, number } => state
+            .pr_links
+            .list_for_pr(&repo, number)
+            .await
+            .map(|threads| ResponseBody::PrThreads {
+                repo,
+                number,
+                threads,
+            })
+            .map_err(crate::pr_links::PrLinkError::into_proto),
         ClientRequest::ListThreadPullRequests { thread_id } => state
             .pr_links
             .list(&thread_id)
@@ -752,6 +780,228 @@ pub(crate) async fn read(
     }
 }
 
+/// These operations may wait on a remote service. The caller checks the
+/// target host before admission and keeps the viewer separate from the write.
+pub(crate) async fn change(
+    state: &AppState,
+    origin: &SessionOrigin,
+    viewer: u64,
+    current: impl Fn() -> bool,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    match request {
+        ClientRequest::ForgeRerunChecks {
+            account_id,
+            repo,
+            number,
+            expected_head,
+        } => {
+            let account = state
+                .forge
+                .account_for(account_id.as_deref(), &repo)
+                .map_err(ForgeServiceError::into_proto)?;
+            let forge = &state.forge;
+            let chosen = Some(account.account_id.as_str());
+            let read = match expected_head {
+                Some(head) => forge.rerun_checks_at(chosen, &repo, number, &head).await,
+                None => forge.rerun_checks(chosen, &repo, number).await,
+            };
+            if read.is_ok() {
+                // This connection now listens for the PR's pushed checks
+                // (ADR-123).
+                forge.note_reader_if(viewer, &account.account_id, &repo, number, current);
+            }
+            read.map(|checks| ResponseBody::ForgeChecks { checks })
+                .map_err(ForgeServiceError::into_proto)
+        }
+        ClientRequest::ForgeHandPrToAgent {
+            account_id,
+            repo,
+            number,
+            thread_id,
+            target,
+            review_thread_id,
+        } => state
+            .forge
+            .hand_pr_to_agent(
+                &state.manager,
+                account_id.as_deref(),
+                &repo,
+                number,
+                thread_id.as_ref(),
+                target,
+                review_thread_id.as_deref(),
+            )
+            .await
+            .map(|handoff| ResponseBody::ForgeHandoff { handoff })
+            .map_err(ForgeServiceError::into_proto),
+        ClientRequest::LinkPullRequest {
+            thread_id,
+            account_id,
+            repo,
+            number,
+        } => state
+            .pr_links
+            .link(&thread_id, account_id.as_deref(), &repo, number)
+            .await
+            .map(|pull| ResponseBody::ThreadPullRequest { pull })
+            .map_err(crate::pr_links::PrLinkError::into_proto),
+        ClientRequest::UnlinkPullRequest {
+            thread_id,
+            repo,
+            number,
+        } => state
+            .pr_links
+            .unlink(&thread_id, &repo, number)
+            .await
+            .map(|()| ResponseBody::Ack)
+            .map_err(crate::pr_links::PrLinkError::into_proto),
+        ClientRequest::WatchPullRequest {
+            thread_id,
+            repo,
+            number,
+        } => state
+            .pr_links
+            .watch(&thread_id, &repo, number)
+            .await
+            .map(|()| ResponseBody::Ack)
+            .map_err(crate::pr_links::PrLinkError::into_proto),
+        ClientRequest::UnwatchPullRequest {
+            thread_id,
+            repo,
+            number,
+        } => {
+            state
+                .pr_links
+                .unwatch(&thread_id, &repo, number)
+                .await
+                .map_err(crate::pr_links::PrLinkError::into_proto)?;
+            Ok(ResponseBody::Ack)
+        }
+        ClientRequest::LinkIssue {
+            thread_id,
+            account_id,
+            scope,
+            issue_id,
+        } => state
+            .issue_links
+            .link(&thread_id, account_id.as_deref(), &scope, &issue_id)
+            .await
+            .map(|issue| ResponseBody::ThreadIssue { issue })
+            .map_err(crate::issue_links::IssueLinkError::into_proto),
+        ClientRequest::UnlinkIssue {
+            thread_id,
+            scope,
+            issue_id,
+        } => state
+            .issue_links
+            .unlink(&thread_id, &scope, &issue_id)
+            .await
+            .map(|()| ResponseBody::Ack)
+            .map_err(crate::issue_links::IssueLinkError::into_proto),
+        ClientRequest::ForgeUpdateIssue {
+            account_id,
+            repo,
+            number,
+            update,
+        } => {
+            // One fresh ownership check per request: the write and the
+            // read-only flag the response carries are the same answer, and a
+            // cached read answer must never authorise the write.
+            let read_only = !repo_is_owned_fresh(state, &repo).await;
+            if read_only {
+                return Err(read_only_repo(&repo));
+            }
+            state
+                .forge
+                .update_issue(account_id.as_deref(), &repo, number, &update)
+                .await
+                .map(|issue| ResponseBody::ForgeIssue { issue, read_only })
+                .map_err(ForgeServiceError::into_proto)
+        }
+        ClientRequest::ForgeCreateIssue {
+            account_id,
+            repo,
+            issue,
+        } => {
+            if !repo_is_owned_fresh(state, &repo).await {
+                return Err(read_only_repo(&repo));
+            }
+            state
+                .forge
+                .create_issue(account_id.as_deref(), &repo, &issue)
+                .await
+                .map(|issue| ResponseBody::ForgeIssue {
+                    issue,
+                    read_only: false,
+                })
+                .map_err(ForgeServiceError::into_proto)
+        }
+        ClientRequest::LinearCreateIssue {
+            project_id,
+            issue,
+            expected,
+        } => {
+            if !project_is_known(state, &project_id).await {
+                return Err(ProtoError::new(
+                    rein_protocol::ProtoErrorCode::NotFound,
+                    "that project is no longer on this computer",
+                    "Refresh the project list and choose another project",
+                ));
+            }
+            let result = state
+                .linear
+                .create_issue(&project_id, &issue, expected.as_ref())
+                .await;
+            if let Ok(created) = &result {
+                record_audit(
+                    state,
+                    origin,
+                    "linear.issue_created",
+                    Some("linear_issue"),
+                    Some(&created.summary.identifier),
+                    json!({"project": project_id, "chars": issue.body.len()}),
+                );
+            }
+            result
+                .map(|issue| ResponseBody::LinearIssue {
+                    issue,
+                    read_only: false,
+                })
+                .map_err(ForgeServiceError::into_proto)
+        }
+        ClientRequest::LinearCommentIssue {
+            account_id,
+            issue_id,
+            body,
+        } => {
+            if !linear_issue_owned(state, &account_id, &issue_id).await? {
+                return Err(ProtoError::new(
+                    rein_protocol::ProtoErrorCode::Forbidden,
+                    "this Linear team is not attached to a project on this host, so its issues are read-only",
+                    "Choose the team for a project in Settings → Source control",
+                ));
+            }
+            let result = state.linear.comment(&account_id, &issue_id, &body).await;
+            if result.is_ok() {
+                record_audit(
+                    state,
+                    origin,
+                    "linear.issue_comment",
+                    Some("linear_issue"),
+                    Some(&issue_id),
+                    json!({"chars": body.len()}),
+                );
+            }
+            result
+                .map(|comment| ResponseBody::LinearIssueCommentPosted { comment })
+                .map_err(ForgeServiceError::into_proto)
+        }
+        other if super::jira::matches(&other) => super::jira::write(state, origin, other).await,
+        other => Err(crate::server::not_implemented(&other)),
+    }
+}
+
 /// Handles one forge request.
 pub(super) async fn handle(
     conn: &Connection,
@@ -807,170 +1057,6 @@ pub(super) async fn handle(
             .remove_account(&account_id)
             .map(|()| ResponseBody::Ack)
             .map_err(ForgeServiceError::into_proto),
-        ClientRequest::ForgeRerunChecks {
-            account_id,
-            repo,
-            number,
-            expected_head,
-        } => {
-            let account = conn
-                .state
-                .forge
-                .account_for(account_id.as_deref(), &repo)
-                .map_err(ForgeServiceError::into_proto)?;
-            let forge = &conn.state.forge;
-            let chosen = Some(account.account_id.as_str());
-            let read = match expected_head {
-                Some(head) => forge.rerun_checks_at(chosen, &repo, number, &head).await,
-                None => forge.rerun_checks(chosen, &repo, number).await,
-            };
-            if read.is_ok() {
-                // This connection now listens for the PR's pushed checks
-                // (ADR-123).
-                conn.state.forge.note_reader_if(
-                    conn.viewer_id,
-                    &account.account_id,
-                    &repo,
-                    number,
-                    || true,
-                );
-            }
-            read.map(|checks| ResponseBody::ForgeChecks { checks })
-                .map_err(ForgeServiceError::into_proto)
-        }
-        request @ (ClientRequest::ForgeOpenPr { .. }
-        | ClientRequest::ForgeComment { .. }
-        | ClientRequest::ForgeCommentIssue { .. }
-        | ClientRequest::ForgeReply { .. }) => {
-            handle_deferred(&conn.state, &conn.origin, request).await
-        }
-        ClientRequest::LinkPullRequest {
-            thread_id,
-            account_id,
-            repo,
-            number,
-        } => conn
-            .state
-            .pr_links
-            .link(&thread_id, account_id.as_deref(), &repo, number)
-            .await
-            .map(|pull| ResponseBody::ThreadPullRequest { pull })
-            .map_err(crate::pr_links::PrLinkError::into_proto),
-        ClientRequest::UnlinkPullRequest {
-            thread_id,
-            repo,
-            number,
-        } => conn
-            .state
-            .pr_links
-            .unlink(&thread_id, &repo, number)
-            .await
-            .map(|()| ResponseBody::Ack)
-            .map_err(crate::pr_links::PrLinkError::into_proto),
-        ClientRequest::ListPrThreads { repo, number } => conn
-            .state
-            .pr_links
-            .list_for_pr(&repo, number)
-            .await
-            .map(|threads| ResponseBody::PrThreads {
-                repo,
-                number,
-                threads,
-            })
-            .map_err(crate::pr_links::PrLinkError::into_proto),
-        ClientRequest::WatchPullRequest {
-            thread_id,
-            repo,
-            number,
-        } => conn
-            .state
-            .pr_links
-            .watch(&thread_id, &repo, number)
-            .await
-            .map(|()| ResponseBody::Ack)
-            .map_err(crate::pr_links::PrLinkError::into_proto),
-        ClientRequest::UnwatchPullRequest {
-            thread_id,
-            repo,
-            number,
-        } => {
-            conn.state
-                .pr_links
-                .unwatch(&thread_id, &repo, number)
-                .await
-                .map_err(crate::pr_links::PrLinkError::into_proto)?;
-            Ok(ResponseBody::Ack)
-        }
-        ClientRequest::ForgeUpdateIssue {
-            account_id,
-            repo,
-            number,
-            update,
-        } => {
-            // One fresh ownership check per request: the write and the
-            // read-only flag the response carries are the same answer, and a
-            // cached read answer must never authorise the write.
-            let read_only = !repo_is_owned_fresh(&conn.state, &repo).await;
-            if read_only {
-                return Err(read_only_repo(&repo));
-            }
-            conn.state
-                .forge
-                .update_issue(account_id.as_deref(), &repo, number, &update)
-                .await
-                .map(|issue| ResponseBody::ForgeIssue { issue, read_only })
-                .map_err(ForgeServiceError::into_proto)
-        }
-        ClientRequest::ForgeCreateIssue {
-            account_id,
-            repo,
-            issue,
-        } => {
-            if !repo_is_owned_fresh(&conn.state, &repo).await {
-                return Err(read_only_repo(&repo));
-            }
-            conn.state
-                .forge
-                .create_issue(account_id.as_deref(), &repo, &issue)
-                .await
-                .map(|issue| ResponseBody::ForgeIssue {
-                    issue,
-                    read_only: false,
-                })
-                .map_err(ForgeServiceError::into_proto)
-        }
-        ClientRequest::LinearCreateIssue {
-            project_id,
-            issue,
-            expected,
-        } => {
-            if !project_is_known(&conn.state, &project_id).await {
-                return Err(ProtoError::new(
-                    rein_protocol::ProtoErrorCode::NotFound,
-                    "that project is no longer on this computer",
-                    "Refresh the project list and choose another project",
-                ));
-            }
-            let result = conn
-                .state
-                .linear
-                .create_issue(&project_id, &issue, expected.as_ref())
-                .await;
-            if let Ok(created) = &result {
-                conn.audit(
-                    "linear.issue_created",
-                    Some("linear_issue"),
-                    Some(&created.summary.identifier),
-                    json!({"project": project_id, "chars": issue.body.len()}),
-                );
-            }
-            result
-                .map(|issue| ResponseBody::LinearIssue {
-                    issue,
-                    read_only: false,
-                })
-                .map_err(ForgeServiceError::into_proto)
-        }
         ClientRequest::ListIssueFilters => issue_filters(conn.state.forge.issue_filters().list()),
         ClientRequest::SaveIssueFilter {
             filter_id,
@@ -1039,88 +1125,8 @@ pub(super) async fn handle(
                 })
                 .map_err(ForgeServiceError::into_proto)
         }
-        ClientRequest::LinearCommentIssue {
-            account_id,
-            issue_id,
-            body,
-        } => {
-            if !linear_issue_owned(conn, &account_id, &issue_id).await? {
-                return Err(ProtoError::new(
-                    rein_protocol::ProtoErrorCode::Forbidden,
-                    "this Linear team is not attached to a project on this host, so its issues are read-only",
-                    "Choose the team for a project in Settings → Source control",
-                ));
-            }
-            let result = conn
-                .state
-                .linear
-                .comment(&account_id, &issue_id, &body)
-                .await;
-            if result.is_ok() {
-                conn.audit(
-                    "linear.issue_comment",
-                    Some("linear_issue"),
-                    Some(&issue_id),
-                    json!({"chars": body.len()}),
-                );
-            }
-            result
-                .map(|comment| ResponseBody::LinearIssueCommentPosted { comment })
-                .map_err(ForgeServiceError::into_proto)
-        }
-        ClientRequest::LinkIssue {
-            thread_id,
-            account_id,
-            scope,
-            issue_id,
-        } => conn
-            .state
-            .issue_links
-            .link(&thread_id, account_id.as_deref(), &scope, &issue_id)
-            .await
-            .map(|issue| ResponseBody::ThreadIssue { issue })
-            .map_err(crate::issue_links::IssueLinkError::into_proto),
-        ClientRequest::UnlinkIssue {
-            thread_id,
-            scope,
-            issue_id,
-        } => conn
-            .state
-            .issue_links
-            .unlink(&thread_id, &scope, &issue_id)
-            .await
-            .map(|()| ResponseBody::Ack)
-            .map_err(crate::issue_links::IssueLinkError::into_proto),
-        ClientRequest::ForgeHandPrToAgent {
-            account_id,
-            repo,
-            number,
-            thread_id,
-            target,
-            review_thread_id,
-        } => {
-            if let Some(target) = &target
-                && let Some(error) = conn.local_host_error(&target.host)
-            {
-                Err(error)
-            } else {
-                conn.state
-                    .forge
-                    .hand_pr_to_agent(
-                        &conn.state.manager,
-                        account_id.as_deref(),
-                        &repo,
-                        number,
-                        thread_id.as_ref(),
-                        target,
-                        review_thread_id.as_deref(),
-                    )
-                    .await
-                    .map(|handoff| ResponseBody::ForgeHandoff { handoff })
-                    .map_err(ForgeServiceError::into_proto)
-            }
-        }
-        request @ (ClientRequest::ListThreadPullRequests { .. }
+        request @ (ClientRequest::ListPrThreads { .. }
+        | ClientRequest::ListThreadPullRequests { .. }
         | ClientRequest::ListThreadIssues { .. }) => match account(&conn.state, &request) {
             Ok(from) => read(&conn.state, &from, conn.viewer_id, || true, request).await,
             Err(error) => Err(error),
@@ -1173,17 +1179,16 @@ fn read_only_repo(repo: &rein_protocol::ForgeRepoRef) -> ProtoError {
 
 /// Whether a Linear issue's team is attached to a project on this host.
 async fn linear_issue_owned(
-    conn: &Connection,
+    state: &AppState,
     account_id: &str,
     issue_id: &str,
 ) -> Result<bool, ProtoError> {
-    let team_id = conn
-        .state
+    let team_id = state
         .linear
         .team_id(account_id, issue_id)
         .await
         .map_err(ForgeServiceError::into_proto)?;
-    Ok(linear_team_owned(&conn.state, account_id, &team_id).await)
+    Ok(linear_team_owned(state, account_id, &team_id).await)
 }
 
 /// Whether a Linear team is attached to a project that still exists.
@@ -1233,7 +1238,8 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             let seen = generation.subscribe();
             let permission = crate::server::Permission::new(move || {
                 crate::remote::authorize_scope(&devices, &origin, rein_protocol::PairScope::View)?;
-                if !matches!(seen.has_changed(), Ok(false))
+                if *seen.borrow()
+                    || !matches!(seen.has_changed(), Ok(false))
                     || !forge.has_reader(viewer, &account.account_id, &repo, number)
                 {
                     return Err(changed());

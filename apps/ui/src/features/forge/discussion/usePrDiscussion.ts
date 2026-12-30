@@ -15,6 +15,7 @@ import { hasNoActions } from "../actions/plan";
 import type { PrAct, Press, ReadStamp } from "../reads";
 import { usePrApi } from "../route/usePrRoute";
 import type { ForgeApi } from "../store";
+import { wasRefused } from "../writeOnce";
 import { prScope } from "./keptText";
 
 export type PrDiscussion = {
@@ -144,7 +145,7 @@ export function usePrDiscussion({
   press: (act: PrAct) => Pick<Press, "api"> | null;
   /** The same question for drawing a control. */
   can: (act: PrAct) => boolean;
-  /** A change was made; the page should read what it changed. */
+  /** A change was made, or may have been; the page should read what it changed. */
   onWritten: (type: ForgePrWrite["type"]) => void;
 }): PrDiscussion {
   const api = usePrApi();
@@ -205,6 +206,9 @@ export function usePrDiscussion({
         onWritten(change.type);
         return written;
       } catch (cause) {
+        // It may have been made: the page shows what the forge has now before
+        // anybody decides whether to send it again.
+        if (!wasRefused(cause)) onWritten(change.type);
         // Asked of the same computer and account that refused it.
         const theirs = isConflict(cause)
           ? await textNow(go.api, repo, number, accountId, change)

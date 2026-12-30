@@ -11,7 +11,8 @@ import type { ChangesThread } from "./store";
  * after a later edit an entry can hold newer lines than its key says. It is
  * something to show, never a base for Revert, and the Changes tab reads its
  * files again behind it. One read while an agent worked, or that names another
- * version than the key, is marked `passing`: whoever shows it reads again. A diff against HEAD has no such key and is not kept.
+ * version than the key, is marked `passing`: whoever shows it reads again. A diff
+ * against HEAD has no such key and is not kept.
  *
  * An entry belongs to a computer (`pageOwner.ts`) and goes with it.
  */

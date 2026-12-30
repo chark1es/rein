@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   endRefusals,
   expiredTargets,
+  forgetRefusal,
   hostRefused,
   keptDataAccess,
   LEFT_KEEP_MS,
@@ -87,6 +88,20 @@ describe("what may be done with the data of a computer that refuses this device 
     const again = await import("./refusals");
     expect(again.keptDataAccess(ATLAS, 2_000)).toBe("hide");
     expect(again.refusalOf(ATLAS)).toEqual({ ...about, computer: ATLAS, since: 1_000 });
+  });
+
+  it("ends when its data goes, also when storage could not be read at that moment", () => {
+    noteRefusal(ATLAS, about, 1_000);
+    const { localStorage } = window;
+    const busy = () => {
+      throw new Error("the disk is busy");
+    };
+    vi.stubGlobal("window", { localStorage: { ...localStorage, getItem: busy } });
+    forgetRefusal(ATLAS);
+    vi.stubGlobal("window", { localStorage });
+    // The next look makes that change on what is stored.
+    expect(keptDataAccess(ATLAS, 1_000)).toBe("use");
+    expect(localStorage.getItem("rein.refused.computers")).toBeNull();
   });
 
   it("still hides where the browser refuses storage", () => {

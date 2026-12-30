@@ -8,11 +8,13 @@ const front = vi.hoisted(() => ({
   computer: "paired:a",
   replaced: new Set<(client: unknown) => void>(),
   client: { onEvent: () => () => undefined, onReady: () => () => undefined },
+  toasts: [] as { description?: string }[],
 }));
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   getClient: () => front.client,
+  pushToast: (toast: { description?: string }) => front.toasts.push(toast),
   onClientChange: (listener: (client: unknown) => void) => {
     front.replaced.add(listener);
     return () => front.replaced.delete(listener);
@@ -20,6 +22,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 }));
 
 import { getState, store } from "@/lib/store/appStore";
+import { tellThreadsForgotten } from "@/lib/store/cache/forgotten";
 import {
   changeSkills,
   ensureSkillEvents,
@@ -29,6 +32,7 @@ import {
   resetSkillsStore,
   setSkillOn,
   setSkillsRequesterForTests,
+  stopSkillEvents,
 } from "./store";
 
 await ensureNamespaces(["library"]);
@@ -59,7 +63,20 @@ beforeEach(() => {
   front.computer = "paired:a";
   setKeptHosts({ ofComputer: () => front.computer, front: () => "local" } as unknown as KeptHosts);
   resetSkillsStore();
-  store.setState({ ...getState(), localHostId: "atlas" });
+  front.toasts.length = 0;
+  store.setState({
+    ...getState(),
+    localHostId: "atlas",
+    machines: {
+      local: {
+        key: "local",
+        name: "Desk upstairs",
+        kind: "local",
+        machineId: null,
+        alwaysOn: null,
+      },
+    },
+  });
   ensureSkillEvents();
 });
 afterEach(() => {
@@ -110,5 +127,50 @@ describe("another computer of the same host name", () => {
     finish();
     expect(await change).toBe(false);
     expect(names()).toEqual(["of the second"]);
+    // A refusal is said, and of which computer.
+    const said = front.toasts.map(({ description }) => description);
+    if (how === "refuses") expect(said).toEqual([expect.stringContaining("On Desk upstairs.")]);
+    else expect(said).toEqual([]);
+  });
+
+  it("is not shown the list that was read before Skills was ever opened", async () => {
+    // The sidebar and Settings read it too, and follow no connection.
+    stopSkillEvents();
+    let isStuck = false;
+    setSkillsRequesterForTests(async (request) => {
+      if (request.type !== "skills_list") return { type: "skill_conflicts", conflicts: [] };
+      if (isStuck) return new Promise<ResponseBody>(() => undefined);
+      return has(skill("1", "of the first"));
+    });
+    await loadSkills();
+    expect(names()).toEqual(["of the first"]);
+    front.computer = "paired:b";
+    expect(names()).toBeUndefined();
+    isStuck = true;
+    void loadSkills();
+    expect(names()).toBeUndefined();
+    expect(getSkillsState().loading).toBe(true);
+    // Nothing can be changed by the list of the other one.
+    expect(await setSkillOn("1", false)).toBe(false);
+  });
+
+  it("leaves no report behind of a computer that has gone", async () => {
+    let refuse: () => void = () => undefined;
+    setSkillsRequesterForTests(async (request) => {
+      if (request.type === "skills_list") return has(skill("1", "review"));
+      if (request.type === "skills_remove") {
+        await new Promise<void>((resolve) => {
+          refuse = resolve;
+        });
+        throw new Error("Busy");
+      }
+      return { type: "skill_conflicts", conflicts: [] };
+    });
+    await loadSkills();
+    const change = changeSkills("remove", ["1"]);
+    tellThreadsForgotten(() => true);
+    refuse();
+    expect(await change).toBeNull();
+    expect(getSkillsState().bulkReports.size).toBe(0);
   });
 });

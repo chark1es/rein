@@ -675,6 +675,41 @@ describe("every computer at once (ADR-115)", () => {
     delete fake.damaged.laptop;
   });
 
+  it("reads the list on the next hello when the one a repair asked for never came", async () => {
+    const laptop = clientNamed("laptop");
+    const lists = () => laptop.requests.filter((body) => body.type === "list_threads").length;
+    const resumed = (damagedThreads: number): ReadyInfo => ({
+      ...ready("host_laptop", "m_laptop", false),
+      reconnected: true,
+      resumedFrom: 40,
+      journalId: "j_laptop",
+      daemonBootId: "boot_l1",
+      damagedThreads,
+    });
+    const hello = async (info: ReadyInfo) => {
+      for (const listener of laptop.handlers.ready) listener(info);
+      await settle();
+    };
+    fake.damaged.laptop = 2;
+    await hello({ ...resumed(2), reconnected: false, resumedFrom: null });
+    const listed = lists();
+    // A resume that missed nothing keeps the list.
+    await hello(resumed(2));
+    expect(lists()).toBe(listed);
+
+    const request = laptop.request as ReturnType<typeof vi.fn>;
+    request.mockRejectedValueOnce(new Error("the connection went"));
+    for (const listener of laptop.handlers.damaged) listener(1);
+    await settle();
+    // The hello says the number that is on screen, and the conversation is still missing.
+    fake.damaged.laptop = 1;
+    await hello(resumed(1));
+    expect(lists()).toBe(listed + 1);
+    await hello(resumed(1));
+    expect(lists()).toBe(listed + 1);
+    delete fake.damaged.laptop;
+  });
+
   it("follows each computer's own Thread groups switch, on every device (ADR-145)", async () => {
     const local = clientNamed("local");
     const laptop = clientNamed("laptop");

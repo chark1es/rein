@@ -75,11 +75,40 @@ let refreshAfterBulk = false;
 const bulkRevisions = new Map<string, number>();
 /** Grows as another computer comes to the front: what was asked of the last one is not this one's. */
 let computers = 0;
+/**
+ * Whose `state` is, the reports aside. Two computers can have the same host name, and
+ * the sidebar and Settings read the list before Skills follows the connection, so
+ * every use of it asks.
+ */
+let boundTo: string | null = null;
+let blank = initialState;
 const listeners = new Set<() => void>();
 
 export function set(patch: Partial<SkillsState>): void {
   state = { ...state, ...patch };
   for (const listener of listeners) listener();
+}
+
+/** Starts over once another computer is in front, or `anew` for a new connection. */
+function follow(anew = false): void {
+  const owner = frontOwner();
+  if (!anew && boundTo === owner) return;
+  const isFirst = boundTo === null && !anew;
+  boundTo = owner;
+  if (isFirst) return;
+  // An answer still on its way is the other computer's.
+  loadRevision += 1;
+  computers += 1;
+  set({ ...initialState, bulkReports: state.bulkReports });
+}
+
+/** What may be shown now: nothing of another computer, until its own list is read. */
+function shown(): SkillsState {
+  if (boundTo === null || boundTo === frontOwner()) return state;
+  if (blank.bulkReports !== state.bulkReports) {
+    blank = { ...initialState, bulkReports: state.bulkReports };
+  }
+  return blank;
 }
 
 /** Whose a report is: two computers can have the same host name, and the same skills. */
@@ -91,18 +120,26 @@ onOwnerRetired(() => {
 });
 
 /** For a request: writes to the store only while the computer it was asked of is in front. */
-export function skillsHere(host: HostId): { set: typeof set; isHere: () => boolean } {
+export function skillsHere(host: HostId): {
+  set: typeof set;
+  isHere: () => boolean;
+  isFront: () => boolean;
+} {
   const from = computers;
+  const owner = frontOwner();
+  const isFront = () => from === computers && owner === frontOwner();
   return {
     set: (patch) => {
-      if (from === computers) set(patch);
+      if (isFront()) set(patch);
     },
-    isHere: () => from === computers && state.host === host,
+    isHere: () => isFront() && state.host === host,
+    /** The same computer is in front, whatever is listed of it. */
+    isFront,
   };
 }
 
 export function getSkillsState(): SkillsState {
-  return state;
+  return shown();
 }
 
 type SkillsRequest = Extract<ClientRequest, { type: `skills_${string}` }>;
@@ -124,6 +161,7 @@ export async function send(request: SkillsRequest): Promise<ResponseBody> {
 export function resetSkillsStore(): void {
   loadRevision++;
   bulkRevisions.clear();
+  boundTo = null;
   state = initialState;
   for (const listener of listeners) listener();
 }
@@ -134,14 +172,20 @@ export function useSkills<T>(selector: (value: SkillsState) => T): T {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    () => selector(state),
-    () => selector(state),
+    () => selector(shown()),
+    () => selector(shown()),
   );
 }
 
 /** The host id the daemon reports for its own machine. */
 export function skillsHost(): HostId | null {
   return getState().localHostId;
+}
+
+/** The same for a request, once `state` is that computer's. Never in a render. */
+export function askedHost(): HostId | null {
+  follow();
+  return skillsHost();
 }
 
 /**
@@ -216,7 +260,7 @@ function fail(action: SkillsAction, error: unknown): ProtoError {
 
 /** Loads the inventory and unresolved conflicts. */
 export async function loadSkills(options: { force?: boolean } = {}): Promise<void> {
-  const host = skillsHost();
+  const host = askedHost();
   if (!host) {
     set({
       loading: false,
@@ -277,12 +321,15 @@ export function beginBulkChange(host: HostId) {
   bulkRevisions.set(place, revision);
   refreshAfterBulk = state.refreshing;
   set({ bulkBusy: true, refreshing: false });
-  const current = () => revision === loadRevision && host === skillsHost();
+  // By the computer as well: the next change goes to the one in front by then.
+  const current = () =>
+    revision === loadRevision && host === skillsHost() && place === reportKey(host);
   return {
     /** Where its report goes, whichever computer is in front by then. */
     place,
     current,
-    latest: () => bulkRevisions.get(place) === revision,
+    /** Not once its computer has gone: nothing drops what is reported after that. */
+    latest: () => bulkRevisions.get(place) === revision && !isRetired(place),
     finish() {
       if (bulkRevisions.get(place) === revision) bulkRevisions.delete(place);
       if (revision === loadRevision) {
@@ -320,10 +367,7 @@ export function ensureSkillEvents(): void {
   if (unsubscribe) return;
   attach(getClient());
   unsubscribeClient = onClientChange((client) => {
-    // An answer still on its way is the other computer's.
-    loadRevision += 1;
-    computers += 1;
-    set({ ...initialState, bulkReports: state.bulkReports });
+    follow(true);
     attach(client);
   });
 }

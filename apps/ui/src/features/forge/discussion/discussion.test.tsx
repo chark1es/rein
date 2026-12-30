@@ -11,7 +11,7 @@ import type {
   ForgePrWritten,
   ResponseBody,
 } from "@/gen";
-import { protoError, ReinRequestError } from "@/lib/client/errors";
+import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 import { formDrafts } from "@/lib/sideDrafts";
 
@@ -307,6 +307,19 @@ describe("reactions and threads", () => {
   });
 });
 
+it("does not say that a reaction was not changed when the answer was lost", async () => {
+  serve({
+    write: () => Promise.reject(new ReinRequestError(clientProto("internal", "requestTimeout"))),
+  });
+  render(<Page />);
+  await press("Heart: 2");
+  await waitFor(() =>
+    expect(mock.toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Whether the reaction was changed is not known." }),
+    ),
+  );
+});
+
 describe("while the page may not send a change", () => {
   it("draws every control of the discussion as off", async () => {
     serve();
@@ -417,6 +430,29 @@ describe("a review", () => {
     expect(screen.getByRole("dialog")).toBeTruthy();
     expect(within(screen.getByRole("dialog")).getByText("Why?")).toBeTruthy();
   });
+
+  it.each([
+    ["was lost", clientProto("internal", "requestTimeout"), true],
+    ["is a refusal", protoError("invalid_request", "a line is not in the diff"), false],
+  ])(
+    "shows what the forge has now unless its answer is a refusal: it %s",
+    async (_what, answer, reads) => {
+      serve({ write: () => Promise.reject(new ReinRequestError(answer)) });
+      render(<Page />);
+      await draftLine();
+      await press("Review with 1 comment");
+      await press("Submit review");
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(await dialog.findByText("Why?")).toBeTruthy();
+      await waitFor(() =>
+        expect(
+          dialog.getByRole<HTMLButtonElement>("button", { name: "Submit review" }).disabled,
+        ).toBe(false),
+      );
+      expect(sent()).toHaveLength(1);
+      expect(onWritten.mock.calls).toEqual(reads ? [["submit_review"]] : []);
+    },
+  );
 
   it("holds a review whose commit was replaced while it was open", async () => {
     serve();

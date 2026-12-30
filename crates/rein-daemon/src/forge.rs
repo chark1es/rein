@@ -2367,6 +2367,7 @@ impl ForgeService {
             }
             self.note_pr_state(&account, repo, number, pr.summary.state);
         }
+        crate::server::check_effect().map_err(|error| ForgeError::Conflict(error.message))?;
         let (thread_id, turn_id) = match thread_id {
             Some(thread_id) => {
                 let accepted = manager

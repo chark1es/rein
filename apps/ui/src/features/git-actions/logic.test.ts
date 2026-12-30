@@ -785,6 +785,16 @@ describe("files left out of a commit that nothing can be chosen from", () => {
     expect(lostExclusions(given, unstaged, [])).toEqual([]);
   });
 
+  it("hold back the staged files alone too, where those cannot be named", () => {
+    // By name git would take all of `app.ts`, of which only a part is staged. And
+    // `private.env` can be staged again before the daemon looks.
+    const partly = now({ staged: list("app.ts"), unstaged: list("app.ts", "private.env") });
+    expect(commitSelection(partly, false, out).paths).toBeNull();
+    expect(lostExclusions(partly, false, out)).toEqual(out);
+    expect(lostExclusions(partly, false, [])).toEqual([]);
+    expect(lostExclusions(now({ staged: list() }), false, out)).toEqual(out);
+  });
+
   it("stay out by name when they are not among the changes just now", () => {
     const gone = now({ staged: list("app.ts") });
     expect(commitSelection(gone, true, out).paths).toEqual(["app.ts"]);

@@ -18,12 +18,13 @@ import type {
 } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
+import { resetKeptHostsForTests, setKeptHosts } from "@/lib/keptHost";
 import { forgetLongRefused, forgetSavedThreads } from "@/lib/store/cache/instance";
 import { resetKeptWorkForTests, useUnsentWork } from "@/lib/store/cache/keptWork";
+import { frontPane } from "@/lib/store/pageOwner";
 import { endRefusals, noteAccepted, noteRefusal, REFUSED_KEEP_MS } from "@/lib/store/refusals";
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import { reachDaemon } from "@/test/workOwner";
-
 import { otherBranchOf } from "./keptEdits";
 import {
   DIFF_REFRESH_MS,
@@ -2403,6 +2404,39 @@ describe("watcher batches and searches (ADR-209)", () => {
       expect(tab("b.ts")).toBeUndefined();
     });
 
+    it("writes nothing on another computer that came to the front meanwhile", async () => {
+      let front = "machine:a";
+      setKeptHosts({
+        ofThread: () => front,
+        ofComputer: () => front,
+        ofClient: () => null,
+        front: () => front,
+        countOf: () => 1,
+        hasThread: () => true,
+        mayTake: () => true,
+        remember: () => undefined,
+      });
+      workspace.owner = frontPane();
+      try {
+        await openA("one\n");
+        const release = holdNext("fs_read");
+        let end: Promise<string> | undefined;
+        await act(async () => {
+          end = latest?.revertTo(shown("a.ts", { after: "one\n" }));
+          end?.catch(() => undefined);
+        });
+        // It has the same file, with the same text.
+        front = "machine:b";
+        await releaseHold(release);
+        await expect(end).rejects.toThrow();
+        expect(state.requests.some((request) => request.type === "fs_write")).toBe(false);
+        expect(state.files["a.ts"]).toBe("one\n");
+      } finally {
+        delete workspace.owner;
+        resetKeptHostsForTests();
+      }
+    });
+
     it("gives an open tab the earlier text", async () => {
       await openA("one\n");
       expect(await revert(shown("a.ts", { after: "one\n" }))).toBe("reverted");
@@ -2994,6 +3028,36 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     await waitFor(() => tab("a.ts")?.loading === false);
     expect(tab("a.ts")?.content).toBe("one\n");
     expect(rows()).toHaveLength(1);
+  });
+
+  it("shows no edit of the computer whose pairing another one took over", async () => {
+    let paired = "paired:a";
+    setKeptHosts({
+      ofThread: () => paired,
+      ofComputer: () => paired,
+      ofClient: () => null,
+      front: () => "local",
+      countOf: () => 1,
+      hasThread: () => true,
+      mayTake: () => true,
+      remember: () => undefined,
+    });
+    try {
+      workspace.owner = frontPane();
+      // It cannot be stored, so it is only in the page.
+      await edit(".env", "KEY=a\n", "KEY=of the first\n");
+      paired = "paired:b";
+      workspace.owner = frontPane();
+      for (const root of roots) act(() => root.unmount());
+      roots = [];
+      latest = null;
+      await mount();
+      await settled();
+      expect(tab(".env")).toBeUndefined();
+    } finally {
+      delete workspace.owner;
+      resetKeptHostsForTests();
+    }
   });
 
   it("treats an edit whose original was dropped as a conflict, on any file", async () => {

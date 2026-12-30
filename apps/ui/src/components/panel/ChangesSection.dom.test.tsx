@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RevertPlan } from "@/features/changes/store";
-import type { FsTurnFile, ThreadSummary, TurnId } from "@/gen";
+import type { FsDiff, FsTurnFile, ThreadSummary, TurnId } from "@/gen";
 import { forgetKeptScroll } from "@/hooks/use-kept-scroll";
 import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
@@ -111,6 +111,15 @@ describe("Changes Revert buttons", () => {
     expect(planRevert).not.toHaveBeenCalled();
     expect(revertButton("other.ts")?.getAttribute("aria-disabled")).toBeNull();
     expect(revertAll()?.disabled).toBe(false);
+  });
+
+  it("says of a file that is too large to show that this is why", async () => {
+    const large = { path: modified.path, too_large: true, before: "one\n", after: null } as FsDiff;
+    const changes = panel([modified], undefined, [modified.path]);
+    await render({ ...changes, diffs: { [modified.path]: large } });
+    const held = revertButton("edited.ts");
+    expect(held?.getAttribute("aria-disabled")).toBe("true");
+    expect(held?.getAttribute("aria-description")).toContain("too large to show");
   });
 
   it("turns off Revert all while every file waits for its new diff", async () => {

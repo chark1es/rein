@@ -529,3 +529,24 @@ describe("loadDiffsBounded", () => {
     expect(started).toEqual(["a"]);
   });
 });
+
+test("puts nothing back over a file that is too large to show", async () => {
+  const sent: string[] = [];
+  const against = againstFor("agent", thread, "turn_1");
+  const reverted = await revertFile(
+    async (request) => {
+      sent.push(request.type);
+      const sides = { before: "small\n", after: null, binary: false, too_large: true };
+      return {
+        type: "fs_diff",
+        diff: { path: file.path, against, label: "Turn", note: null, ...sides },
+      };
+    },
+    thread,
+    "turn_1",
+    { ...file, before_etag: "small", after_etag: "grown", baseline: "present" },
+    null,
+  );
+  expect(reverted.outcome).toBe("skipped");
+  expect(sent).toEqual(["fs_diff"]);
+});

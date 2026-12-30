@@ -96,6 +96,7 @@ import { composerCommands } from "@/lib/composerCommands";
 import { sentPrompts } from "@/lib/composerHistory";
 import {
   type ComposerReference,
+  chipKey,
   readReferences,
   referenceKey,
   referencesKey,
@@ -129,7 +130,7 @@ import {
   useStashes,
 } from "@/lib/promptStash";
 import { showComposer } from "@/lib/shownComposers";
-import { type QueuedEdit, queuedEdits } from "@/lib/sideDrafts";
+import { queuedEdits } from "@/lib/sideDrafts";
 import {
   consumeComposerRestore,
   editQueuedMessage,
@@ -164,7 +165,15 @@ import {
 } from "./phoneComposer";
 import { PressButton, PressHeldButton, PressMenuItem } from "./pressed";
 import { useTypedAnswersBack } from "./questionDraft";
-import { beginEditSave, useSavingEdit } from "./queuedEditSave";
+import {
+  beginEditSave,
+  type EditBase,
+  editSaveOf,
+  endEditSave,
+  onEditAnswer,
+  tellEditAnswer,
+  useSavingEdit,
+} from "./queuedEditSave";
 import { ThreadControls } from "./ThreadControls";
 import { useComposerBox, useComposerEditor } from "./useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "./useFileDrop";
@@ -196,17 +205,29 @@ export function hasSendable(input: {
 const NO_ROWS: QueuedMessage[] = [];
 
 /**
- * The version an edit of `message` replaces: the one it was begun from. For an edit
- * kept by an older build, which noted none, the text says whether it is still that one.
+ * The version an edit of `message` replaces: the one it was begun from. For an edit that
+ * notes none, begun on an older daemon or kept by an older build, the text says whether
+ * it is still that one.
  */
 function editBase(
-  kept: QueuedEdit | null,
+  kept: { originalText: string; revision?: number | undefined } | null,
   message: QueuedMessage,
-): { revision: number | undefined; isChanged?: true } {
+): Pick<EditBase, "revision" | "isChanged"> {
   if (kept?.revision !== undefined) return { revision: kept.revision };
   const { revision } = message;
   const isChanged = kept !== null && revision !== undefined && message.text !== kept.originalText;
   return { revision, ...(isChanged ? { isChanged } : {}) };
+}
+
+/** Keeps the words of an open edit, with the version of its message they replace. */
+function keepEdit(
+  place: readonly string[],
+  messageId: string,
+  { originalText, revision }: EditBase,
+  text: string,
+): void {
+  const base = { messageId, originalText, ...(revision === undefined ? {} : { revision }) };
+  queuedEdits.write(place, { ...base, text });
 }
 
 /** The tallest the box grows: 132 px on a desktop, four lines on a phone. */
@@ -239,10 +260,10 @@ function resizeBox(element: HTMLTextAreaElement, measure: () => string): void {
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
 function removeSentReferences(key: string, sent: readonly ComposerReference[]): void {
   if (sent.length === 0) return;
-  const sentKeys = new Set(sent.map(referenceKey));
+  const sentKeys = new Set(sent.map(chipKey));
   writeReferences(
     key,
-    readReferences(key).filter((reference) => !sentKeys.has(referenceKey(reference))),
+    readReferences(key).filter((reference) => !sentKeys.has(chipKey(reference))),
   );
 }
 
@@ -277,36 +298,18 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * storage untouched, so Cancel reads it back and restores whatever is really
    * saved — including text another tab wrote during the edit.
    */
-  const [openEdit, setEditing] = useState<{
-    /** The thread it belongs to: a switch shows the next one before this clears. */
-    threadId: string;
-    messageId: string;
-    /** The message's text when the edit began, to tell changed text apart. */
-    originalText: string;
-    /** The version of the message this edit replaces, as it was on screen (ADR-325). */
-    revision: number | undefined;
-    /** Somebody changed it since the edit began: the next Save replaces their words. */
-    isChanged?: true;
-  } | null>(null);
+  const [openEdit, setEditing] = useState<
+    | (EditBase & {
+        /** The thread it belongs to: a switch shows the next one before this clears. */
+        threadId: string;
+        messageId: string;
+      })
+    | null
+  >(null);
   const editing = openEdit?.threadId === summary.thread_id ? openEdit : null;
-  /**
-   * The edit session on screen now, for a reply that started before it.
-   *
-   * A Save's answer may arrive after the person opened another message; it
-   * belongs to the edit that submitted it and must not close the new one.
-   */
+  /** The edit on screen now, for what started before it. */
   const editingRef = useLatest(editing);
-  /**
-   * The edit buffer's revision, counted from the edit's own text.
-   *
-   * A Save names the revision it submitted. Its acknowledgement may arrive
-   * after the person typed again; the editor then stays open with the newer
-   * text instead of discarding it.
-   */
-  const editRevision = useRef(0);
   const editSaving = useSavingEdit(trayKey);
-  /** The Save on its way, and whether another message has taken the box since. */
-  const savingEdit = useRef<{ messageId: string; text: string; displaced: boolean } | null>(null);
   /** The thread whose unsaved edit was looked for, once each time it is shown. */
   const editLookedFor = useRef<string | null>(null);
   const followUp = useFollowUpBehavior();
@@ -953,21 +956,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (!editing) {
         revision.current = writeThreadDraft(summary.host, summary.thread_id, value);
       } else {
-        editRevision.current += 1;
-        queuedEdits.write(
-          [summary.host, summary.thread_id],
-          value === editing.originalText
-            ? null
-            : {
-                messageId: editing.messageId,
-                originalText: editing.originalText,
-                text: value,
-                ...(editing.revision === undefined ? {} : { revision: editing.revision }),
-              },
-        );
+        const place = [summary.host, summary.thread_id];
+        // The words from before are a change as well while a Save replaces them.
+        const isSaving = editSaveOf(trayKey)?.messageId === editing.messageId;
+        const isChange = value !== editing.originalText || isSaving;
+        if (isChange) keepEdit(place, editing.messageId, editing, value);
+        else queuedEdits.write(place, null);
       }
     },
-    [summary.host, summary.thread_id, editing, showText],
+    [summary.host, summary.thread_id, trayKey, editing, showText],
   );
 
   /**
@@ -1268,8 +1265,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (!submission.keys.every((key) => files.keys.includes(key))) return false;
       const ids = files.attachments.map((file) => file.id);
       if (!submission.attachments.every((file) => ids.includes(file.id))) return false;
-      const chips = readReferences(refsKey).map(referenceKey);
-      if (!sentReferences.every((chip) => chips.includes(referenceKey(chip)))) return false;
+      const chips = readReferences(refsKey).map(chipKey);
+      if (!sentReferences.every((chip) => chips.includes(chipKey(chip)))) return false;
       if (recalled) {
         return (
           showsDraftOf(submittedHost, submittedThread) &&
@@ -1345,7 +1342,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   const beginEdit = (message: QueuedMessage) => {
     if (sending) return;
-    editRevision.current += 1;
     // Changed text not saved yet: this message's own comes back with it, and
     // another's is kept aside. One whose Save is on its way waits for the
     // answer, which puts it aside if the Save fails.
@@ -1353,10 +1349,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const left = queuedEdits.read(key);
     const own = left?.messageId === message.message_id ? left : null;
     if (left && !own) {
-      const saving = savingEdit.current;
+      const saving = editSaveOf(trayKey);
       if (saving?.messageId === left.messageId && saving.text === left.text) {
         saving.displaced = true;
-      } else {
+      } else if (left.text !== left.originalText) {
         keepEditAside(left.text);
       }
       queuedEdits.write(key, null);
@@ -1423,89 +1419,93 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     [editing, text, summary.host, summary.thread_id, showDraftAfterEdit],
   );
 
-  /**
-   * Points the open edit at the version it replaces from now on: its text and its
-   * revision together. What is in the box stays, and is kept unless it is that text.
-   */
-  const rebaseEdit = (next: NonNullable<typeof openEdit>) => {
-    setEditing(next);
-    const { messageId, originalText, revision } = next;
-    const now = ref.current?.value ?? text;
-    queuedEdits.write(
-      [summary.host, summary.thread_id],
-      now === originalText
-        ? null
-        : { messageId, originalText, text: now, ...(revision === undefined ? {} : { revision }) },
-    );
-  };
-
   const saveEdit = async () => {
     // Both Saves (the edit bar's and Send's slot) come here; an emptied
     // text-only message is never saved (see `hasSendable`).
     if (!editing || !sendable) return;
-    const submitted = editing;
-    const submittedRevision = editRevision.current;
-    const message = queued?.find((item) => item.message_id === submitted.messageId);
+    const { messageId } = editing;
+    const message = queued?.find((item) => item.message_id === messageId);
     if (!message) {
       endEdit(false);
       return;
     }
+    const base = editBase(editing, message);
+    if (base.isChanged && !editing.isChanged) {
+      // Begun while the computer named no versions. It does now, and somebody changed
+      // the message: only another press replaces what is there.
+      const theirs: EditBase = { originalText: message.text, ...base };
+      setEditing({ ...editing, ...theirs });
+      keepEdit([summary.host, summary.thread_id], messageId, theirs, text);
+      return;
+    }
     // One Save at a time, whichever button or key asks: words typed since the
     // press stay in the box, to be saved once this one is answered.
-    const saved = beginEditSave(trayKey);
-    if (!saved) return;
-    const saving = { messageId: submitted.messageId, text, displaced: false };
-    savingEdit.current = saving;
+    const save = beginEditSave(trayKey, messageId, text);
+    if (!save) return;
+    // Whose edit it is, named before the wait. From here on what is kept says what
+    // became of it: the box can be gone, or another one, by the time of the answer.
+    const place = [...fixedThreadPlace(summary.host, summary.thread_id)];
+    keepEdit(place, messageId, editing, text);
     // `.finally`, not try/finally, which the React Compiler cannot compile.
     const answer = await editQueuedMessage(
       summary.thread_id,
-      submitted.messageId,
+      messageId,
       text,
       message.attachments,
-      submitted.revision,
-    ).finally(saved);
-    if (savingEdit.current === saving) savingEdit.current = null;
-    if (answer !== true) {
-      if (saving.displaced) keepEditAside(text);
-      // Changed by somebody else meanwhile. Its new words are in the thread; the edit
-      // stays as it is, and only another press replaces what is there now.
-      else if (answer !== false && editingRef.current === submitted) {
-        const { text: originalText, revision } = answer;
-        rebaseEdit({ ...submitted, originalText, revision, isChanged: true });
-      }
+      base.revision,
+    ).finally(() => endEditSave(trayKey, save));
+    if (answer !== true && save.displaced) {
+      keepEditAside(text);
       return;
     }
-    // Saved even if the person moved to another thread meanwhile: there is
-    // nothing left to reopen when they come back.
-    const kept = queuedEdits.read([summary.host, summary.thread_id]);
-    if (kept?.messageId === submitted.messageId && kept.text === text) {
-      queuedEdits.write([summary.host, summary.thread_id], null);
-    }
-    // A reply that lands after another message was opened (or after the edit
-    // ended) must not touch the box: it acknowledges the message it saved, not
-    // whatever the person is editing now.
-    if (editingRef.current !== submitted) return;
-    // The acknowledgement names the text it submitted. If the person typed
-    // again while it was in flight, that newer text stays in the open editor;
-    // closing it here would silently discard what they just wrote.
-    if (editRevision.current !== submittedRevision) {
-      // It goes on from what was just saved. Where that was changed again already, the
-      // next Save still names the version before, and is told so.
-      const row = sliceFor(ownMachine)?.queues[summary.thread_id]?.queued.find(
-        (item) => item.message_id === submitted.messageId,
-      );
-      const isOwn = row?.text.trim() === text.trim();
-      const { isChanged: _over, ...rest } = submitted;
-      rebaseEdit({
-        ...rest,
+    const kept = queuedEdits.read(place);
+    // Refused, given up meanwhile, or another message has the box.
+    if (answer === false || kept?.messageId !== messageId) return;
+    // A row with these very words is this save too: an earlier answer of it was lost.
+    const row =
+      answer === true
+        ? sliceFor(ownMachine)?.queues[summary.thread_id]?.queued.find(
+            (item) => item.message_id === messageId,
+          )
+        : answer;
+    const isOwn = row?.text.trim() === text.trim();
+    if (answer !== true && !isOwn) {
+      // Changed by somebody else meanwhile. Its new words are in the thread; the edit
+      // stays as it is, and only another press replaces what is there now.
+      const theirs: EditBase = {
+        originalText: answer.text,
+        revision: answer.revision,
+        isChanged: true,
+      };
+      keepEdit(place, messageId, theirs, kept.text);
+      tellEditAnswer(trayKey, messageId, theirs);
+    } else if (kept.text === text) {
+      queuedEdits.write(place, null);
+      tellEditAnswer(trayKey, messageId, null);
+    } else {
+      // More was typed meanwhile: it goes on from what was just saved. Where that was
+      // changed again already, the next Save still names the version before, and is
+      // told so.
+      const saved: EditBase = {
         originalText: text,
-        revision: isOwn ? row?.revision : submitted.revision,
-      });
+        revision: isOwn ? row?.revision : base.revision,
+      };
+      keepEdit(place, messageId, saved, kept.text);
+      tellEditAnswer(trayKey, messageId, saved);
+    }
+  };
+
+  // The answer to a Save, also of one that a box before this one asked for.
+  const onAnswer = useLatest((messageId: string, base: EditBase | null) => {
+    if (editing?.messageId !== messageId) return;
+    if (base) {
+      setEditing({ threadId: editing.threadId, messageId, ...base });
       return;
     }
     endEdit(true);
     requestAnimationFrame(autosize);
-  };
+  });
+  useEffect(() => onEditAnswer(trayKey, (...answer) => onAnswer.current(...answer)), [trayKey]);
 
   const cancelEdit = () => {
     endEdit(true);
@@ -1545,7 +1545,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (left && !row && queueRows.length < summary.queued_count) return;
     editLookedFor.current = trayKey;
     if (!left) return;
-    if (!row || row.text === left.text) {
+    // One that says what the message says is no change, unless a Save is replacing that.
+    const isSaving = editSaveOf(trayKey)?.messageId === left.messageId;
+    if (!row || (row.text === left.text && !isSaving)) {
       queuedEdits.write(key, null);
       if (!row) showDraftAfterEdit(left.text);
       return;

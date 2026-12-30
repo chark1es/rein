@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { ClientRequest, ForgePrLifecycle, ForgePrSummary, ResponseBody } from "@/gen";
-import { protoError, ReinRequestError } from "@/lib/client/errors";
+import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => ({
@@ -280,12 +280,28 @@ describe("the menu", () => {
   });
 
   it("shows the forge's reason for a refusal and reads the pull request again", async () => {
-    serve({ actions: ["close"] }, new Error("GitHub refused: locked"));
+    serve(
+      { actions: ["close"] },
+      new ReinRequestError(protoError("forbidden", "GitHub refused: locked")),
+    );
     const calls = mount();
     await choose("Close pull request");
     await waitFor(() => expect(calls.onChanged).toHaveBeenCalled());
     expect(mock.toast).toHaveBeenCalledWith(
-      expect.objectContaining({ variant: "error", description: "GitHub refused: locked" }),
+      expect.objectContaining({
+        title: "The pull request was not changed.",
+        description: "GitHub refused: locked",
+      }),
+    );
+  });
+
+  it("does not say that nothing changed when the answer was lost", async () => {
+    serve({ actions: ["close"] }, new ReinRequestError(clientProto("internal", "requestTimeout")));
+    const calls = mount();
+    await choose("Close pull request");
+    await waitFor(() => expect(calls.onChanged).toHaveBeenCalled());
+    expect(mock.toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: expect.stringContaining("What happened to #7") }),
     );
   });
 });

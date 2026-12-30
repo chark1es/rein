@@ -1326,6 +1326,75 @@ async fn completed_imports_never_restore_a_removed_project_on_startup() {
 }
 
 #[tokio::test]
+async fn discovery_keeps_looking_after_a_deleted_first_folder_even_for_cached_heads() {
+    let f = Fixture::new().await;
+    let old = f.home.join("old");
+    std::fs::create_dir(&old).unwrap();
+    let claude = f.claude_in(&old, "early", Some("early"), "First", 10);
+    let codex = f.codex(Some("later"), "Second", 20);
+    let mut records = vec![
+        serde_json::json!({"type":"session_meta","payload":{"id":"later","cwd":old}}),
+        serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Second"}}),
+    ];
+    records.extend((0..210).map(|_| serde_json::json!({"type":"progress"})));
+    records.push(serde_json::json!({"type":"turn_context","payload":{"cwd":f.workspace}}));
+    write(&codex, &records, 20);
+    let body = std::fs::read_to_string(&claude).unwrap();
+    let visit = serde_json::json!({"type":"progress","cwd":f.workspace});
+    let filler = "{\"type\":\"progress\"}\n".repeat(210);
+    std::fs::write(claude, format!("{body}{filler}{visit}\n")).unwrap();
+    assert_eq!(
+        f.import.scan().await.projects[0].path,
+        old.display().to_string()
+    );
+    std::fs::remove_dir(&old).unwrap();
+    let scan = f.import.scan().await;
+    assert_eq!(scan.projects[0].key, f.key());
+    assert_eq!(scan.projects[0].importable, 2);
+    assert_eq!(scan.warnings, [FOLDER_WARNING]);
+    assert_eq!(ids(&f.page(0, 10).await), ["early", "later"]);
+    assert_eq!(f.import(Some("later")).await.warnings, [FOLDER_WARNING]);
+    let mut events = f.import.subscribe();
+    f.import_project().await;
+    let mut saw_import = false;
+    while let Ok(event) = events.try_recv() {
+        if event.progress.running && event.progress.imported > 0 {
+            saw_import = true;
+            assert_eq!(event.progress.warnings, [FOLDER_WARNING]);
+        }
+    }
+    assert!(saw_import);
+    assert_eq!(f.threads().await, 2);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_plain_project_keeps_its_subfolders_but_rejects_a_nested_repository() {
+    let f = Fixture::new().await;
+    let child = f.workspace.join("notes");
+    let nested = f.workspace.join("repo");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::create_dir_all(nested.join(".git")).unwrap();
+    for (id, folder) in [("plain", child), ("nested", nested)] {
+        let file = f.claude(id, Some(id), "Start", 10);
+        let body = std::fs::read_to_string(&file).unwrap();
+        let visit = serde_json::json!({"type":"progress","cwd":folder});
+        std::fs::write(file, format!("{body}{visit}\n")).unwrap();
+    }
+    let done = f.import(Some("plain")).await;
+    assert!(done.warnings.is_empty());
+    let meta = f.manager.thread_meta(&done.thread_id).await.unwrap();
+    assert_eq!(Path::new(&meta.workspace_path), f.workspace);
+    let found = f.find(Some("nested")).await.unwrap();
+    assert_eq!(
+        f.import.import_session(found).await.unwrap_err().code,
+        ProtoErrorCode::Conflict
+    );
+    assert_eq!(f.threads().await, 1);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_removed_subfolder_preserves_the_conversation_and_reports_the_uncertainty() {
     let f = Fixture::new().await;
     std::fs::create_dir(f.workspace.join(".git")).unwrap();

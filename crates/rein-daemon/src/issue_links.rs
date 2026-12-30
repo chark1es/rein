@@ -267,6 +267,7 @@ impl IssueLinkService {
             title,
             linked_at: Utc::now(),
         };
+        crate::server::check_effect().map_err(|error| IssueLinkError::Tracker(error.message))?;
         self.journal.upsert_issue_link(&record).await?;
         Ok(ThreadIssue {
             scope: record.scope,

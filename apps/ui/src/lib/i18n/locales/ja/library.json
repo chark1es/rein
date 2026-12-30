@@ -379,6 +379,7 @@
       "fixing": "修正中…",
       "twins": "{{names}} は名前が違うだけで同じファイルです。"
     },
+    "onComputer": "{{computer}} での操作です。",
     "addFailed": "そのスキルを追加できませんでした。",
     "checkSkillFile": "SKILL.md が存在し、パスが読み取れることを確認してください。",
     "updateFailed": "スキルを更新できませんでした。",

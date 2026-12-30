@@ -158,6 +158,12 @@ impl Admission {
         };
         events.splice(0..0, answered);
         events.extend(released);
+        self.observe_end(events, false);
+    }
+
+    /// A saved failure can be followed by a saved delivery. Keep the
+    /// remaining receipts until the persistent inbox has been reconciled.
+    pub(crate) fn observe_end(&mut self, events: &mut Vec<HarnessEvent>, from_history: bool) {
         let Some(index) = events
             .iter()
             .position(|e| matches!(e, HarnessEvent::TurnCompleted { .. }))
@@ -171,7 +177,7 @@ impl Admission {
         if self.pending.is_empty() {
             return;
         }
-        if *status == TurnStatus::Completed {
+        if *status == TurnStatus::Completed || (from_history && self.persistent_inbox) {
             if let Some(HarnessEvent::TurnCompleted { usage, .. }) = self.held.take() {
                 self.carried.merge(&usage);
             }

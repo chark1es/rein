@@ -73,8 +73,9 @@ export type PanelChanges = {
   actionable: boolean;
   /**
    * Files whose diff on screen is of another version than the list, by
-   * {@link showsListed}: the new diff is on its way, or could not be read. Revert
-   * waits for it, since it would discard edits nobody was shown.
+   * {@link showsListed}: the new diff is on its way, could not be read, or the file
+   * is too large to show. Revert waits for it, since it would discard edits nobody
+   * was shown.
    */
   moved: ReadonlySet<string>;
   /**
@@ -396,7 +397,8 @@ export function usePanelChanges(
       setNearSeen((current) => {
         const seen = current.scope === nearScope ? current.paths : NO_PATHS;
         if (paths.every((path) => seen.has(path))) return current;
-        return { scope: nearScope, paths: new Set([...seen, ...paths]) };
+        // The newest first: that is where the reader is by now.
+        return { scope: nearScope, paths: new Set([...paths, ...seen]) };
       }),
     [nearScope],
   );
@@ -455,7 +457,7 @@ export function usePanelChanges(
       wantedKey === "all"
         ? listed.files
         : wantedKey === "near"
-          ? listed.files.filter((file) => near.has(file.path))
+          ? [...near].flatMap((path) => files.get(path) ?? [])
           : [listed.files.find((file) => `path:${file.path}` === wantedKey) ?? listed.files[0]];
     const working = isRunning(now.current.work);
     const isRead = (file: FsTurnFile) => {
@@ -531,13 +533,17 @@ export function usePanelChanges(
         const file = files.get(path);
         if (diff && file) {
           const since = began.get(path) ?? "";
-          const proven = etags && showsListed(diff, file, { etags, asked: true });
+          // There is nothing to wait for in a file that is too large to show.
+          const proven =
+            etags && (diff.too_large || showsListed(diff, file, { etags, asked: true }));
           const passing = etags ? !proven : isRunning(since) || since !== now.current.work;
           const key = keyOf(file);
           if (key) rememberTurnDiff(key, diff, passing);
           if (proven || !etags) done.set(path, { version: version(file), passing, proven });
           else {
-            // It moved after its list, which is behind now: both are read again.
+            // It moved after its list, which is behind now: both are read again. What
+            // was read before is not on screen any more, so it counts no longer.
+            done.delete(path);
             failed.set(path, round);
             const seen = JSON.stringify([path, file.after_etag, diff.after_etag]);
             if (!chased.has(seen)) {

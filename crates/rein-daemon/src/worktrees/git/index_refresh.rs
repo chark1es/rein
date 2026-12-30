@@ -562,7 +562,13 @@ fn same_entries(dir: &Path, a: &Path, b: &Path, limit: Duration) -> bool {
     let Some(first) = entries(dir, a, limit).filter(|listing| !listing.is_empty()) else {
         return false;
     };
-    entries(dir, b, limit.saturating_sub(started.elapsed())).is_some_and(|second| second == first)
+    let left = || limit.saturating_sub(started.elapsed());
+    if entries(dir, b, left()).as_ref() != Some(&first) {
+        return false;
+    }
+    // A hook can turn a staged empty file into intent-to-add without
+    // changing the listing. A refresh must preserve that distinction too.
+    visible(dir, a, left()).is_some_and(|old| visible(dir, b, left()).as_ref() == Some(&old))
 }
 
 /// Everything the index file `index` stages, as one `ls-files --stage -v`
@@ -1043,9 +1049,7 @@ impl IndexBackup {
         let Some(before) = &self.before else {
             return !self.index.exists();
         };
-        Stamp::of(&before.0)
-            .is_ok_and(|before| Stamp::of(&self.index).is_ok_and(|now| now == before))
-            || same_entries(dir, &before.0, &self.index, limit)
+        before.matches(&self.index) || same_entries(dir, &before.0, &self.index, limit)
     }
 
     /// Whether files rein staged are still staged against today's `HEAD`,

@@ -235,6 +235,17 @@ describe("the notice", () => {
     expect(undoClaimsShortcut()).toBe(false);
   });
 
+  it("leaves mod+z to the field typed in while the action waited for its answer", () => {
+    const claims = [beginUndoClaim("settle", "late_a"), beginUndoClaim("settle", "late_b")];
+    releaseUndoShortcut();
+    showUndoNotices(claims.map((claim) => ({ action: "settled", claim, undo: vi.fn() })));
+    // The notice still offers it.
+    expect(currentUndoNotice()).toEqual({ action: "settled", count: 2 });
+    expect(undoClaimsShortcut()).toBe(false);
+    showUndoNotice({ action: "settled", claim: beginUndoClaim("settle", "late_c"), undo: vi.fn() });
+    expect(undoClaimsShortcut()).toBe(true);
+  });
+
   it("reports only what was actually restored", async () => {
     showUndoNotice({
       action: "settled",
