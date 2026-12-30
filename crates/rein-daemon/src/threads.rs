@@ -21739,6 +21739,35 @@ impl Inner {
         }
     }
 
+    /// Spend the native attempt in memory and on disk before
+    /// releasing the record. A new session can take over on the *same*
+    /// switch, so the SQL switch guard alone cannot protect its new id.
+    async fn save_native_fallback(&self, record: &mut ThreadRecord, rewind: bool) {
+        record.meta.resume_id = None;
+        record.meta.agent_fingerprint = None;
+        record.meta.handoff_pending = true;
+        if let Some(imported) = record.meta.imported.as_mut() {
+            imported.native_resume = false;
+        }
+        if let Some(forked) = record.meta.forked_from.as_mut() {
+            forked.native_fork = false;
+        }
+        if rewind {
+            record.meta.pending_rewind = Some(rein_protocol::PendingRewind::Handoff);
+        }
+        if let Err(error) = self
+            .journal
+            .fall_back_from_native_resume(
+                &record.meta.thread_id,
+                record.meta.switch_generation,
+                rewind,
+            )
+            .await
+        {
+            tracing::warn!(%error, thread_id = %record.meta.thread_id, "could not save the history handoff after a native session");
+        }
+    }
+
     /// Drops a native id the harness said is gone, when no retry could carry
     /// the turn that found out (ADR-200).
     ///
@@ -21752,41 +21781,25 @@ impl Inner {
     /// session of this generation that reported an id of its own before the
     /// refusal counts as the refused one.
     async fn forget_gone_resume(&self, handle: &ThreadHandle, generation: u64) {
-        let (thread_id, switch_generation) = {
-            let mut record = handle.lock().await;
-            let Some(resumed) = record
-                .resumed_with
-                .clone()
-                .filter(|resumed| resumed.generation == generation)
-            else {
-                return;
-            };
-            let Some(current) = record.meta.resume_id.as_deref() else {
-                return;
-            };
-            let refused =
-                current == resumed.resume_id || record.started_generation == Some(generation);
-            if !refused || record.meta.switch_generation != resumed.switch_generation {
-                return;
-            }
-            record.meta.resume_id = None;
-            record.meta.agent_fingerprint = None;
-            record.meta.handoff_pending = true;
-            if let Some(imported) = record.meta.imported.as_mut() {
-                imported.native_resume = false;
-            }
-            if let Some(forked) = record.meta.forked_from.as_mut() {
-                forked.native_fork = false;
-            }
-            (record.meta.thread_id.clone(), resumed.switch_generation)
+        let mut record = handle.lock().await;
+        let Some(resumed) = record
+            .resumed_with
+            .clone()
+            .filter(|resumed| resumed.generation == generation)
+        else {
+            return;
         };
-        if let Err(error) = self
-            .journal
-            .fall_back_from_native_resume(&thread_id, switch_generation, false)
-            .await
-        {
-            tracing::warn!(%error, "could not forget a gone native conversation");
+        let Some(current) = record.meta.resume_id.as_deref() else {
+            return;
+        };
+        let refused = current == resumed.resume_id || record.started_generation == Some(generation);
+        if !refused || record.meta.switch_generation != resumed.switch_generation {
+            return;
         }
+        if record.live_generation() == Some(generation) {
+            record.history_rejected = Some(generation);
+        }
+        self.save_native_fallback(&mut record, false).await;
     }
 
     fn broadcast(&self, thread_id: &ThreadId, wire: &[Event], seqs: &[u64]) {
@@ -24797,16 +24810,17 @@ impl Inner {
                 }
                 (None, _) => false,
             };
+            // A startup can lose its turn before settlement. Keep the
+            // fallback durable even then, without racing a newer append.
+            if fell_back && let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                tracing::warn!(%error, "could not record a rewound conversation's fallback");
+            }
             // A settlement spawns its own advance; only a turn this failure
             // leaves alone (or a turn the settlement promoted) needs one here.
             (settled, record.active.is_some(), fell_back)
         };
         if fell_back {
-            let meta = handle.lock().await.meta.clone();
-            if let Err(error) = self.journal.upsert_thread(&meta).await {
-                tracing::warn!(%error, "could not record a rewound conversation's fallback");
-            }
-            self.publish_rewind_fallback(&meta.thread_id).await;
+            self.publish_rewind_fallback(&thread_id).await;
         }
         if let Some(generation) = generation {
             self.release_fork_copy(&thread_id, generation).await;
@@ -27318,29 +27332,13 @@ impl Inner {
                         // startup owes the handoff. Leaving it unspent would
                         // make a restart fork the source again, and that copy
                         // would not contain the turn just answered here.
-                        record.meta.resume_id = None;
-                        record.meta.handoff_pending = true;
+                        self.save_native_fallback(&mut record, false).await;
                         // That history is already in front of this session,
                         // which answered from it and keeps using it. The
                         // durable flag is for the startup after this session
                         // is gone; the marker keeps this live session from
                         // receiving the same history again.
                         record.handoff_satisfied_by = Some(generation);
-                        if let Some(forked) = record.meta.forked_from.as_mut() {
-                            forked.native_fork = false;
-                        }
-                        let switch_generation = record.meta.switch_generation;
-                        if let Err(error) = self
-                            .journal
-                            // No rewind is pending on a fork's first turn.
-                            .fall_back_from_native_resume(&fork_id, switch_generation, false)
-                            .await
-                        {
-                            tracing::warn!(
-                                %error,
-                                "could not record a fork's output-confirmed native copy"
-                            );
-                        }
                     }
                     confirm.send_replace(true);
                 }
@@ -28685,20 +28683,7 @@ impl Inner {
                     // adapter reports it.
                     if record.session.is_live(&session) {
                         record.history_rejected = Some(generation);
-                        record.meta.resume_id = None;
-                        record.meta.agent_fingerprint = None;
-                        record.meta.handoff_pending = true;
-                        let switch_generation = record.meta.switch_generation;
-                        if let Err(error) = self
-                            .journal
-                            .fall_back_from_native_resume(&thread_id, switch_generation, false)
-                            .await
-                        {
-                            tracing::warn!(
-                                %error,
-                                "could not record a rejected native history"
-                            );
-                        }
+                        self.save_native_fallback(&mut record, false).await;
                     }
                 }
                 // Taken by the request window above (ADR-201).
@@ -29229,8 +29214,7 @@ impl Inner {
         generation: u64,
         reason: HandoffReason,
     ) -> HandoffRetry {
-        let mut fell_back = false;
-        let (thread_id, switch_generation) = {
+        let (thread_id, fell_back) = {
             let mut record = handle.lock().await;
             // Only the turn this pump's startup carried can be retried; a turn
             // that arrived later belongs to a session of its own.
@@ -29238,7 +29222,7 @@ impl Inner {
                 .active
                 .as_ref()
                 .is_some_and(|active| Arc::ptr_eq(&active.dispatch, turn));
-            if !owns {
+            if !owns || record.session_gen != generation {
                 return HandoffRetry::Declined;
             }
             let rewinding = matches!(
@@ -29262,50 +29246,20 @@ impl Inner {
                 RecoveryOutcome::Stopped => return HandoffRetry::Stopped,
                 RecoveryOutcome::Settled => return HandoffRetry::Declined,
             }
-            record.meta.resume_id = None;
-            record.meta.agent_fingerprint = None;
-            if rewinding {
-                // The native boundary could not be applied. The turn is retried
-                // as a bounded handoff, and later turns keep using the handoff
-                // until a session starts from it.
-                record.meta.pending_rewind = Some(rein_protocol::PendingRewind::Handoff);
-                fell_back = true;
-            }
-            record.meta.handoff_pending = true;
             // The harness lost the conversation: the fresh session's record
             // says so, unless a native origin or rewind explains it
             // (ADR-245).
             if !rewinding && !matches!(reason, HandoffReason::NativeOrigin) {
                 record.compaction.pending_trigger = Some(rein_protocol::CompactionTrigger::Lost);
             }
-            if let Some(imported) = record.meta.imported.as_mut() {
-                imported.native_resume = false;
-            }
-            if let Some(forked) = record.meta.forked_from.as_mut() {
-                forked.native_fork = false;
-            }
             record.session = SessionSlot::None;
-            (record.meta.thread_id.clone(), record.meta.switch_generation)
+            self.save_native_fallback(&mut record, rewinding).await;
+            (record.meta.thread_id.clone(), rewinding)
         };
         // The native copy is abandoned; the source may dispatch again. Only the
         // generation that held the copy opens it, so a retry for another
         // startup cannot release a hold it never took.
         self.release_fork_copy(&thread_id, generation).await;
-        // Only the fallback's own fields, and only while this row is still the
-        // switch they belong to. The write earlier cloned the whole row and
-        // upserted it after releasing the lock, so a Stop and a switch in that
-        // window were undone: the durable row went back to the harness the
-        // person had just left. A switch that lands after this read names a
-        // newer generation and the row is left alone. The rewind flag is part
-        // of the same statement when this fallback replaces a refused native
-        // boundary.
-        if let Err(error) = self
-            .journal
-            .fall_back_from_native_resume(&thread_id, switch_generation, fell_back)
-            .await
-        {
-            tracing::warn!(%error, "could not record a fallback from a dead native resume");
-        }
         if fell_back {
             // The dialog planned a native rewind; the provider refused the
             // boundary. Say so wherever the person is, and keep the news in the
@@ -70403,14 +70357,8 @@ mod tests {
         manager.shutdown().await;
     }
 
-    /// A late fallback write from the session the thread left cannot undo a
-    /// later switch.
-    ///
-    /// The imported thread's one native resume dies, so the daemon falls back to
-    /// a handoff. While that fallback's durable write is still to come, the turn
-    /// is stopped and the thread switches to Codex. The write that lands after
-    /// must change only the fallback's fields, and only on the switch it saw:
-    /// the row the person chose stays the row a restart reads.
+    /// A replacement on the same switch must wait for the fallback's
+    /// write. After a switch, even a replay of that write must be harmless.
     #[tokio::test]
     async fn a_late_fallback_cannot_undo_a_later_switch() {
         let workspace = tempfile::tempdir().expect("tempdir");
@@ -70483,20 +70431,30 @@ mod tests {
             .await
             .expect("the fallback reached its durable write");
 
-        // The requeued prompt goes onto a fresh session and finishes, all while
-        // the fallback's durable write is still waiting.
+        let switch = thread_row(&manager, &thread_id).await.switch_generation;
         manager.inner.spawn_session(handle.clone());
+        assert!(
+            handle.try_lock().is_err(),
+            "a replacement can race the pending fallback"
+        );
+        gate.resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), gate.done.notified())
+            .await
+            .expect("the fallback write finished");
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let replaced = thread_row(&manager, &thread_id).await;
+        assert!(replaced.resume_id.is_some() && !replaced.handoff_pending);
         let outcome = manager
             .switch_thread_harness(&thread_id, switch_request(HarnessKind::Codex))
             .await
             .expect("the idle thread switches");
         assert_eq!(outcome.summary.harness, HarnessKind::Codex);
-
-        gate.resume.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), gate.done.notified())
-            .await
-            .expect("the late fallback write finished");
+        assert!(
+            !journal
+                .fall_back_from_native_resume(&thread_id, switch, false)
+                .await
+                .unwrap()
+        );
 
         let meta = journal
             .list_threads()
