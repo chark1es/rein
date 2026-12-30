@@ -395,6 +395,8 @@ enum Backup {
 /// A restore that wrote its journal and can now apply or roll back.
 #[derive(Debug)]
 pub(crate) struct PreparedRestore {
+    /// Only paths this apply actually changed belong to a live abort.
+    changed: std::sync::OnceLock<Vec<usize>>,
     restore_id: String,
     ops: Vec<RestoreOp>,
     backups: Vec<(PathBuf, Backup)>,
@@ -694,6 +696,7 @@ pub(crate) fn prepare_restore(
         .map_err(|error| format!("could not name the restore journal: {error}"))?;
     let entries = write_record(store, &record_path, thread_id, &root, &repo, &ops, &backups)?;
     Ok(PreparedRestore {
+        changed: Default::default(),
         entries,
         restore_id,
         ops,
@@ -710,6 +713,7 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
         left_alone: prepared.left_alone.clone(),
         ..FileRestore::default()
     };
+    let mut written = Vec::new();
     for (index, op) in prepared.ops.iter().enumerate() {
         if op.already_matches() {
             // The path already holds the checkpoint's bytes and mode: nothing
@@ -717,10 +721,13 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
             continue;
         }
         let mut changed = false;
-        if let Err(error) = apply_op(prepared, index, &mut changed) {
-            // A failed preflight or rename never owned the person's
-            // latest edit. A failed folder sync follows a real change.
-            let rollback_error = rollback(prepared, index + usize::from(changed)).err();
+        let applied = apply_op(prepared, index, &mut changed);
+        // A failed folder sync can follow a successful replacement.
+        if changed {
+            written.push(index);
+        }
+        if let Err(error) = applied {
+            let rollback_error = rollback(prepared, &written).err();
             return match rollback_error {
                 // The record is this restore's only way back; keep it until
                 // the rollback itself is on disk, so the next startup can
@@ -735,11 +742,18 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
                 }
             };
         }
+        if !changed {
+            continue;
+        }
         match op.change {
             RestoreChange::Remove => result.deleted += 1,
             RestoreChange::File { .. } | RestoreChange::Symlink { .. } => result.files += 1,
         }
     }
+    prepared
+        .changed
+        .set(written)
+        .map_err(|_| "the prepared restore was already applied".to_string())?;
     Ok(result)
 }
 
@@ -821,7 +835,9 @@ pub(crate) fn finish_restore(prepared: &PreparedRestore) {
 /// The journal is kept when a file cannot be put back, so the next startup
 /// tries the rollback again instead of accepting a half-restored worktree.
 pub(crate) fn abort_restore(prepared: &PreparedRestore) -> Result<(), String> {
-    rollback(prepared, prepared.backups.len())?;
+    if let Some(written) = prepared.changed.get() {
+        rollback(prepared, written)?;
+    }
     remove_record(&prepared.record_path);
     Ok(())
 }
@@ -1694,9 +1710,11 @@ fn remove_record(path: &Path) {
 ///
 /// Every path is attempted, and the first failure is returned: the caller keeps
 /// the journal until the whole rollback is on disk.
-fn rollback(prepared: &PreparedRestore, count: usize) -> Result<(), String> {
+fn rollback(prepared: &PreparedRestore, written: &[usize]) -> Result<(), String> {
     let mut first_error = None;
-    for ((path, backup), entry) in prepared.backups.iter().zip(&prepared.entries).take(count) {
+    for &index in written {
+        let (path, backup) = &prepared.backups[index];
+        let entry = &prepared.entries[index];
         // A later failed write or commit gives us no authority to overwrite
         // an edit made after applying this path. Restore the other safe paths.
         let still_applied =
@@ -2652,6 +2670,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         let fixture = link_rollback_fixture();
         let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        apply_restore(&prepared).unwrap();
         let link = fixture.repo.join("a_link");
         fs::remove_file(&link).unwrap();
         symlink("target.txt/", &link).unwrap();
@@ -2706,6 +2725,29 @@ mod tests {
         assert_eq!(read(&fixture.repo, "b.txt"), "new work");
         assert!(!prepared.unresolved());
         assert!(pending_restore_ids(&fixture.store).is_empty());
+    }
+
+    #[test]
+    fn live_rollback_never_undoes_a_checkpoint_match_it_skipped() {
+        for commit_fails in [false, true] {
+            let fixture = Fixture::new(&[("a", "before a"), ("b", "before b")]);
+            fixture.checkpoint("turn_1");
+            write(&fixture.repo, "a", "after a");
+            write(&fixture.repo, "b", "after b");
+            let prepared = fixture.prepare(&["turn_1"]).unwrap();
+            write(&fixture.repo, "a", "before a");
+            if commit_fails {
+                assert_eq!(apply_restore(&prepared).unwrap().files, 1);
+                abort_restore(&prepared).unwrap();
+                assert_eq!(read(&fixture.repo, "b"), "after b");
+            } else {
+                write(&fixture.repo, "b", "later edit");
+                assert!(apply_restore(&prepared).is_err());
+                assert_eq!(read(&fixture.repo, "b"), "later edit");
+            }
+            assert_eq!(read(&fixture.repo, "a"), "before a");
+            assert!(!prepared.unresolved());
+        }
     }
 
     #[test]
@@ -3845,11 +3887,8 @@ mod tests {
         let fixture = link_rollback_fixture();
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         // The restore puts the link back first; the next write fails.
-        apply_op(&prepared, 0, &mut false).expect("restore the link first");
-        FAIL_SYNC.with(|flag| flag.set(1));
+        write(&fixture.repo, "z.txt", "later edit");
         let result = apply_restore(&prepared);
-        FAIL_SYNC.with(|flag| flag.set(0));
-
         assert!(result.is_err(), "the second write fails and rolls back");
         assert_eq!(
             read(&fixture.repo, "target.txt"),
@@ -3964,6 +4003,7 @@ mod tests {
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         let restore_id = prepared.restore_id().to_owned();
 
+        apply_restore(&prepared).unwrap();
         let outside = tempfile::tempdir().unwrap();
         fs::create_dir_all(outside.path().join("a")).unwrap();
         swap_deep_for_a_link(&fixture, outside.path());
