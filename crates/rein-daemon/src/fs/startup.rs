@@ -29,6 +29,9 @@ pub(crate) struct StartupPaths {
     workspaces: HashSet<String>,
     ready: HashMap<String, Answer>,
     running: HashMap<String, tokio::sync::oneshot::Receiver<Option<Answer>>>,
+    // A sender dropped before the worker began does not mean the
+    // filesystem answered. Startup cleanup must skip those paths too.
+    unprobed: bool,
 }
 
 fn configured() -> impl Iterator<Item = String> {
@@ -85,9 +88,20 @@ impl StartupPaths {
                 self.ready.insert(path.clone(), answer);
                 false
             }
-            Ok(None) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => false,
+            Ok(None) => false,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.unprobed = true;
+                false
+            }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => true,
         });
+    }
+
+    /// A pending create can be inside any checkout, including one reached
+    /// by a different spelling or through a symlink. Never probe it again
+    /// during the same startup while the first pass is still outstanding.
+    pub(crate) fn cleanup_deferred(&self) -> bool {
+        self.unprobed || !self.running.is_empty()
     }
 
     // Keep late replies for the next pass. The receiver doubles as a
@@ -224,6 +238,24 @@ impl StartupPaths {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn startup_cleanup_does_not_repeat_an_open_or_unattempted_probe() {
+        let mut checks = StartupPaths::default();
+        let (send, rx) = tokio::sync::oneshot::channel();
+        checks.running.insert("offline".into(), rx);
+        checks.collect();
+        assert!(checks.cleanup_deferred());
+        drop(send);
+        checks.collect();
+        assert!(checks.cleanup_deferred());
+        let mut checked = StartupPaths::default();
+        let (send, rx) = tokio::sync::oneshot::channel();
+        checked.running.insert("missing".into(), rx);
+        assert!(send.send(None).is_ok());
+        checked.collect();
+        assert!(!checked.cleanup_deferred());
+    }
 
     #[tokio::test]
     async fn eight_blocked_mounts_leave_room_for_a_new_path_and_do_not_run_twice() {

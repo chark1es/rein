@@ -428,7 +428,20 @@ pub(crate) async fn tell_older_threads(threads: &ThreadManager, data_dir: &Path)
 /// turn, a subagent's run or another create: a checkout that is in use, or about
 /// to be, is then the workspace of a thread that is known here. That thread keeps
 /// it: the sweep drops the record without touching the worktree.
-pub(crate) async fn sweep_unfinished_creates(threads: &ThreadManager, data_dir: &Path) {
+pub(crate) async fn sweep_unfinished_creates(
+    threads: &ThreadManager,
+    data_dir: &Path,
+    startup: &crate::fs::startup::StartupPaths,
+) {
+    if !create::has_pending_creates(data_dir) {
+        return;
+    }
+    if startup.cleanup_deferred() {
+        tracing::warn!(
+            "workspace probes still outstanding, leaving unfinished creates for the next start"
+        );
+        return;
+    }
     let Some(in_use) = threads.protected_workspaces().await else {
         return;
     };
