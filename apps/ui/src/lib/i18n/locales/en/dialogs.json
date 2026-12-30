@@ -889,7 +889,8 @@
       "lifecycle": "Its saved history could not be read.",
       "queue": "Its queue of unsent messages could not be read.",
       "claims": "rein cannot tell which of its queued messages were delivered.",
-      "metadata": "Its settings or pending work could not be read."
+      "metadata": "Its settings or pending work could not be read.",
+      "supervisor": "The record of its work as a subagent could not be read. Its history can be read again, but that work stays on hold."
     },
     "holding": "Waiting with it: {{things}}.",
     "holds": {

@@ -6203,6 +6203,23 @@ export function retryThread(threadId: ThreadId): void {
   else void loadThread(threadId, log.nextSeq);
 }
 
+/**
+ * A conversation can be read again: what an earlier read of it failed with says
+ * nothing any more, and would keep it from being loaded when it is opened.
+ */
+export function forgetLoadError(key: MachineKey | null, threadId: ThreadId): void {
+  const state = getState();
+  const { route } = state.ui;
+  const inFront = key === null || key === state.focus;
+  if (inFront && state.threadErrors[threadId] && openedThreadOf(route) === threadId) {
+    retryThread(threadId);
+    return;
+  }
+  patchMachine(key, (slice) =>
+    slice.threadErrors[threadId] ? { threadErrors: omitKey(slice.threadErrors, threadId) } : null,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Live usage frames
 //

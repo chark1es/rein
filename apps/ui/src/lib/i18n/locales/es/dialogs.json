@@ -906,7 +906,8 @@
       "lifecycle": "No se pudo leer su historial guardado.",
       "queue": "No se pudo leer su cola de mensajes sin enviar.",
       "claims": "rein no puede saber cuáles de sus mensajes en cola se entregaron.",
-      "metadata": "No se pudieron leer sus ajustes o su trabajo pendiente."
+      "metadata": "No se pudieron leer sus ajustes o su trabajo pendiente.",
+      "supervisor": "No se pudo leer el registro de su trabajo como subagente. Su historial se puede volver a leer, pero ese trabajo sigue en espera."
     },
     "holding": "Espera con ella: {{things}}.",
     "holds": {

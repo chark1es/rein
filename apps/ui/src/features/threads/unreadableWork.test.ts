@@ -159,6 +159,19 @@ describe("trying a conversation again", () => {
     expect(fake.retryThreadList).toHaveBeenCalledWith("local");
   });
 
+  it("forgets what the conversation could not be loaded with, so Open loads it", async () => {
+    const before = getState();
+    const error = clientProto("not_found", "unreadable");
+    store.setState({ ...before, focus: "local", threadErrors: { t_1: error, t_2: error } });
+    fake.request.mockRejectedValueOnce(refusal("conflict", "Restart rein to reload it."));
+    await tryAgain("local", "t_1");
+    expect(Object.keys(getState().threadErrors)).toEqual(["t_1", "t_2"]);
+    fake.request.mockResolvedValueOnce({ type: "ack" });
+    await tryAgain("local", "t_1");
+    expect(Object.keys(getState().threadErrors)).toEqual(["t_2"]);
+    store.setState(before);
+  });
+
   it("remembers for that run of the daemon that it takes no message yet", async () => {
     const before = getState();
     store.setState({ ...before, focus: "local", daemonBootId: "first" });
