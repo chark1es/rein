@@ -42,8 +42,7 @@ pub(super) struct TurnProbe {
     /// Changes whenever a new turn opens, so a reconcile never settles a
     /// turn other than the one it read history for.
     pub(super) generation: u64,
-    /// When the turn began (epoch ms): an end in history older than this
-    /// belongs to an earlier turn.
+    /// Fallback for older servers that omit all message identities.
     pub(super) since_ms: i64,
 }
 
@@ -52,6 +51,7 @@ pub(super) struct TurnProbe {
 pub(super) struct HistoryEnd {
     /// `succeeded`, `failed` or `interrupted`.
     pub(super) outcome: String,
+    pub(super) idle_id: Option<String>,
     pub(super) error: Value,
     pub(super) created_ms: f64,
     pub(super) parts: Vec<HistoryPart>,
@@ -139,6 +139,18 @@ pub struct OpenCodeParser {
     turn_finish: Option<String>,
     turn_done: bool,
     ending: bool,
+    /// Durable events are ordered within a session, even across clock changes.
+    last_seq: Option<u64>,
+    turn_seq: Option<u64>,
+    execution: Option<String>,
+    messages: HashSet<String>,
+    retired: HashSet<String>,
+    /// An unidentifiable end must wait for the server to confirm idle.
+    unconfirmed: Option<Value>,
+    recovered: bool,
+    sending: bool,
+    sent: bool,
+    status_errors: u8,
     /// The error of a failed step or compaction in this execution. Neither
     /// ends the execution (OpenCode may retry or continue), but a later
     /// `session.execution.failed` without an error of its own reports it.
@@ -234,6 +246,16 @@ impl OpenCodeParser {
             turn_finish: None,
             turn_done: false,
             ending: false,
+            last_seq: None,
+            turn_seq: None,
+            execution: None,
+            messages: HashSet::new(),
+            retired: HashSet::new(),
+            unconfirmed: None,
+            recovered: false,
+            sending: false,
+            sent: false,
+            status_errors: 0,
             turn_error: None,
             turn_open: false,
             turn_generation: 0,
@@ -302,15 +324,32 @@ impl OpenCodeParser {
         };
         let data = &value["data"];
         let created = created_ms(value);
-        // A delayed execution end can follow settlement from history and
-        // the next send. Reject it before it can flush a block or admission.
-        if self.turn_open
-            && created.is_some_and(|time| time < self.turn_since_ms as f64)
-            && (event_type.starts_with("session.execution.")
-                || event_type.starts_with("session.text.")
-                || event_type.starts_with("session.tool."))
-        {
+        if self.stale(value) {
             return Vec::new();
+        }
+        if self.needs_status(value) {
+            self.unconfirmed = Some(value.clone());
+            self.ending = true;
+            return Vec::new();
+        }
+        if let Some(seq) = self.sequence(value) {
+            self.last_seq = Some(seq);
+            if matches!(
+                event_type,
+                "session.execution.started" | "session.inbox.enqueued"
+            ) && self
+                .admission
+                .steer_live(data["inboxID"].as_str().unwrap_or_default())
+                .is_none()
+            {
+                self.turn_seq = Some(seq);
+            }
+        }
+        if event_type == "session.execution.started" {
+            self.execution = data["executionID"].as_str().map(str::to_owned);
+        }
+        if let Some(message) = data["assistantMessageID"].as_str() {
+            self.messages.insert(message.to_owned());
         }
         let mut events = Vec::new();
 
@@ -328,6 +367,9 @@ impl OpenCodeParser {
         // running execution's accumulated usage or tool state.
         if self.admission.steer_live(inbox).is_some() && event_type == "session.inbox.enqueued" {
             return events;
+        }
+        if event_type == "session.inbox.enqueued" && !inbox.is_empty() {
+            self.messages.insert(inbox.to_owned());
         }
         let receipts = match event_type {
             "session.inbox.delivered" if own_steer => {
@@ -349,6 +391,152 @@ impl OpenCodeParser {
         }
         events.extend(self.on_event(event_type, data, created));
         self.admission.observe(receipts, &mut events);
+        events
+    }
+
+    fn sequence(&self, value: &Value) -> Option<u64> {
+        let durable = &value["durable"];
+        let aggregate = durable["aggregateID"].as_str()?;
+        (Some(aggregate) == self.session_id()).then(|| durable["seq"].as_u64())?
+    }
+
+    pub(super) fn stale(&self, value: &Value) -> bool {
+        let data = &value["data"];
+        let kind = value["type"].as_str().unwrap_or_default();
+        if self
+            .sequence(value)
+            .zip(self.last_seq)
+            .is_some_and(|(seq, last)| seq <= last)
+            || ["executionID", "assistantMessageID", "inboxID"]
+                .iter()
+                .filter_map(|key| data[*key].as_str())
+                .any(|id| self.retired.contains(id))
+        {
+            return true;
+        }
+        if kind != "session.execution.started"
+            && let (Some(id), Some(own)) = (data["executionID"].as_str(), &self.execution)
+        {
+            return id != own;
+        }
+        // Anonymous fragments have no stronger evidence of ownership.
+        self.turn_open
+            && self.sequence(value).is_none()
+            && data["assistantMessageID"].is_null()
+            && data["executionID"].is_null()
+            && created_ms(value).is_some_and(|time| time < self.turn_since_ms as f64)
+            && ((kind == "session.execution.started" && self.recovered)
+                || kind.starts_with("session.text.")
+                || kind.starts_with("session.tool."))
+    }
+
+    pub(super) fn needs_status(&self, value: &Value) -> bool {
+        if !self.turn_open
+            || !matches!(
+                value["type"].as_str(),
+                Some(
+                    "session.execution.succeeded"
+                        | "session.execution.failed"
+                        | "session.execution.interrupted"
+                )
+            )
+        {
+            return false;
+        }
+        let data = &value["data"];
+        if self
+            .sequence(value)
+            .zip(self.turn_seq)
+            .is_some_and(|(seq, start)| seq > start)
+            || data["executionID"]
+                .as_str()
+                .is_some_and(|id| self.execution.as_deref() == Some(id))
+            || data["assistantMessageID"]
+                .as_str()
+                .is_some_and(|id| self.messages.contains(id))
+        {
+            return false;
+        }
+        self.recovered
+            || (self.sent
+                && (self.last_turn.is_some()
+                    || created_ms(value).is_some_and(|time| time <= self.turn_since_ms as f64)))
+    }
+
+    /// Compare the newest history segment with the live execution. A known
+    /// message outweighs the wall clock, including after a backwards jump.
+    pub(super) fn history_matches(&self, idle: &Value, messages: &[Value]) -> Option<bool> {
+        if idle["id"]
+            .as_str()
+            .is_some_and(|id| self.retired.contains(id))
+        {
+            return Some(false);
+        }
+        if let (Some(id), Some(own)) = (idle["executionID"].as_str(), &self.execution) {
+            return Some(id == own);
+        }
+        let mut known = false;
+        for id in messages.iter().filter_map(|message| message["id"].as_str()) {
+            if self.messages.contains(id) {
+                return Some(true);
+            }
+            if self.retired.contains(id) {
+                return Some(false);
+            }
+            known = true;
+        }
+        if known && !self.messages.is_empty() {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn awaiting_post(&self) -> bool {
+        self.sending && !self.execution_seen
+    }
+
+    pub(super) fn status_failed(&mut self, probe: &TurnProbe) -> Vec<HarnessEvent> {
+        if !self.checking_end() || self.turn_probe().as_ref() != Some(probe) {
+            return Vec::new();
+        }
+        self.status_errors += 1;
+        if self.status_errors < 3 {
+            return Vec::new();
+        }
+        self.apply_end(&json!({
+            "type":"session.execution.failed",
+            "data":{"error":{"message":"OpenCode reported an end, but its session status could not be checked. Check the session before sending again."}}
+        }))
+    }
+
+    pub(super) fn checking_end(&self) -> bool {
+        self.unconfirmed.is_some()
+    }
+
+    pub(super) fn confirm_status(&mut self, probe: &TurnProbe, active: bool) -> Vec<HarnessEvent> {
+        if self.turn_probe().as_ref() != Some(probe) || self.sending {
+            return Vec::new();
+        }
+        self.status_errors = 0;
+        if active {
+            self.ending = false;
+            return Vec::new();
+        }
+        let Some(event) = self.unconfirmed.take() else {
+            return Vec::new();
+        };
+        self.apply_end(&event)
+    }
+
+    fn apply_end(&mut self, event: &Value) -> Vec<HarnessEvent> {
+        let mut events: Vec<_> = self.flush_resumed_text().into_iter().collect();
+        events.extend(self.on_event(
+            event["type"].as_str().unwrap_or_default(),
+            &event["data"],
+            created_ms(event),
+        ));
+        self.admission.observe(Vec::new(), &mut events);
         events
     }
 
@@ -398,14 +586,26 @@ impl OpenCodeParser {
         // A new prompt is a new turn, even if its `execution.started` is
         // lost: nothing of the last turn carries into it.
         self.reset_turn();
+        self.sent = true;
+        self.turn_seq = None;
         self.execution_seen = false;
         self.open_turn(now_ms)
+    }
+
+    pub(super) fn begin_post(&mut self, now_ms: i64) -> u64 {
+        self.sending = true;
+        self.begin_send(now_ms)
+    }
+
+    pub(super) fn posted(&mut self) {
+        self.sending = false;
     }
 
     /// The prompt that opened turn `generation` was not taken.
     pub(super) fn abandon_send(&mut self, generation: u64) {
         if self.turn_open && self.turn_generation == generation && !self.execution_seen {
             self.turn_open = false;
+            self.unconfirmed = None;
             self.turn_done = true;
             self.state = AgentState::Idle;
         }
@@ -467,7 +667,7 @@ impl OpenCodeParser {
     /// Whether the event stream should reconcile with OpenCode: it went idle
     /// with a started execution and no end seen. Taking it clears it.
     pub(super) fn take_reconcile_request(&mut self) -> bool {
-        std::mem::take(&mut self.wants_reconcile)
+        std::mem::take(&mut self.wants_reconcile) || self.checking_end()
     }
 
     /// Settles the open turn `probe` from OpenCode's history: the same end
@@ -488,8 +688,13 @@ impl OpenCodeParser {
         let Some(event) = end.event(&own) else {
             return Vec::new();
         };
+        if self.sending && !self.execution_seen {
+            self.wants_reconcile = true;
+            return Vec::new();
+        }
         let mut events = self.recover_before_end(probe, end);
-        events.extend(self.push_value(&event));
+        events.extend(self.apply_end(&event));
+        self.recovered = true;
         events
     }
 
@@ -505,6 +710,12 @@ impl OpenCodeParser {
             return Vec::new();
         }
         let mut events = Vec::new();
+        self.messages.extend(end.idle_id.clone());
+        self.messages
+            .extend(end.parts.iter().filter_map(|part| match part {
+                HistoryPart::Text { message, .. } if !message.is_empty() => Some(message.clone()),
+                _ => None,
+            }));
         let mut index = 0;
         let mut matches = true;
         for part in &end.parts {
@@ -1559,6 +1770,8 @@ impl OpenCodeParser {
 
     fn reset_turn(&mut self) {
         self.ending = false;
+        self.unconfirmed = None;
+        self.status_errors = 0;
         self.turn_usage = Usage::default();
         self.turn_steps = 0;
         self.turn_started_ms = None;
@@ -1607,6 +1820,13 @@ impl OpenCodeParser {
     fn finish_turn(&mut self, status: TurnStatus, created: Option<f64>) -> Usage {
         self.turn_error = None;
         self.ending = false;
+        self.unconfirmed = None;
+        self.recovered = false;
+        self.sent = false;
+        self.status_errors = 0;
+        self.turn_seq = None;
+        self.retired.extend(self.execution.take());
+        self.retired.extend(self.messages.drain());
         self.turn_open = false;
         self.may_have_missed_start = false;
         self.reply.clear();
@@ -2519,6 +2739,7 @@ mod tests {
     #[test]
     fn an_old_end_read_before_a_new_execution_does_not_settle_it() {
         let old_end = HistoryEnd {
+            idle_id: None,
             outcome: "succeeded".into(),
             error: Value::Null,
             created_ms: 1_500.0,

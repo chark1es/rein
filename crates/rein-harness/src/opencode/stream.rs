@@ -385,15 +385,14 @@ impl EventStream {
                                 | "session.execution.interrupted"
                         )
                     )
-                    && value["created"]
-                        .as_f64()
-                        .is_none_or(|time| time >= probe.since_ms as f64)
                     && let Some(session) = value["data"]["sessionID"].as_str()
-                    && lock(&self.ctx.parser).mark_ending(session, probe)
+                    && {
+                        let mut parser = lock(&self.ctx.parser);
+                        !parser.stale(&value)
+                            && !parser.needs_status(&value)
+                            && parser.mark_ending(session, probe)
+                    }
                     && let Ok(Some(end)) = self.ctx.history_end(session, Some(probe.since_ms)).await
-                    && value["created"]
-                        .as_f64()
-                        .is_none_or(|time| end.created_ms <= time)
                 {
                     let recovered = lock(&self.ctx.parser).recover_before_end(probe, &end);
                     if !self.send_all(recovered).await {
@@ -447,10 +446,11 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
     };
     // What is shown before anything is read: an approval raised live during
     // the reads is not in OpenCode's older list, and must not be withdrawn.
-    let (probe, own_before, declining_before) = {
+    let (probe, checking, own_before, declining_before) = {
         let parser = lock(&ctx.parser);
         (
             parser.turn_probe(),
+            parser.checking_end(),
             parser.open_approvals(),
             parser.declining(),
         )
@@ -459,7 +459,32 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
         let tracker = lock(&ctx.subagents);
         (tracker.live_children(), tracker.open_approvals())
     };
-    let mut active = ctx.active_sessions().await?;
+    if checking && lock(&ctx.parser).awaiting_post() {
+        return Ok(Vec::new());
+    }
+    let mut active = match ctx.active_sessions().await {
+        Ok(active) => active,
+        Err(reason) => {
+            if checking && let Some(probe) = &probe {
+                tracing::warn!(%reason, "could not confirm the OpenCode execution end");
+                return Ok(lock(&ctx.parser).status_failed(probe));
+            }
+            return Err(reason);
+        }
+    };
+
+    // A terminal event without a reliable identity arrived. A busy
+    // session still belongs to the newer turn. Recheck until idle or a
+    // fresh start, without blocking the stream or reading all approvals.
+    if checking && let Some(probe) = &probe {
+        if active.contains(&own) {
+            return Ok(lock(&ctx.parser).confirm_status(probe, true));
+        }
+        if let Ok(Some(end)) = ctx.history_end(&own, Some(probe.since_ms)).await {
+            return Ok(lock(&ctx.parser).settle_from_history(probe, &end));
+        }
+        return Ok(lock(&ctx.parser).confirm_status(probe, false));
+    }
 
     let mut turn_end = None;
     if let Some(probe) = &probe {
@@ -793,6 +818,31 @@ impl StreamContext {
         let Some(messages) = value["data"].as_array() else {
             return Err("the message list had no data".into());
         };
+        if let Some(since) = since_ms
+            && let Some(index) = messages
+                .iter()
+                .position(|message| message["type"] == "idle")
+        {
+            if messages[..index]
+                .iter()
+                .any(|message| matches!(message["type"].as_str(), Some("user" | "assistant")))
+            {
+                return Ok(None);
+            }
+            let segment = &messages[index + 1..];
+            let count = segment
+                .iter()
+                .take_while(|message| message["type"] != "idle")
+                .count();
+            match lock(&self.parser).history_matches(&messages[index], &segment[..count]) {
+                Some(true) => return Ok(history_end(messages, None)),
+                Some(false) => return Ok(None),
+                None if messages[index]["time"]["created"].as_f64() == Some(since as f64) => {
+                    return Ok(None);
+                }
+                None => {}
+            }
+        }
         Ok(history_end(messages, since_ms))
     }
 }
@@ -850,6 +900,7 @@ pub(super) fn history_end(messages: &[Value], since_ms: Option<i64>) -> Option<H
         }
     }
     Some(HistoryEnd {
+        idle_id: idle["id"].as_str().map(str::to_owned),
         outcome,
         error: idle["error"].clone(),
         created_ms: created(idle),
@@ -1859,7 +1910,15 @@ mod tests {
                 )
                 .is_empty()
         );
-        assert_eq!(parser.push_value(&delta).len(), 1);
+        assert!(
+            parser.push_value(&delta).is_empty(),
+            "the message belonged to the previous turn"
+        );
+        let current = event(
+            "session.text.delta",
+            json!({"assistantMessageID":"c","delta":"new"}),
+        );
+        assert_eq!(parser.push_value(&current).len(), 1);
         let live = parser.push_value(&event(
             "session.tool.failed",
             json!({"id":"abort","error":{"type":"aborted"}}),
@@ -1896,10 +1955,95 @@ mod tests {
             assert!(parser.push_value(&late).is_empty());
             assert_eq!(parser.turn_probe().as_ref(), Some(&probe));
         }
+        assert!(parser.checking_end());
+        assert!(parser.confirm_status(&probe, true).is_empty());
+        assert!(!parser.turn_ended());
         assert_eq!(
-            ended(&parser.push_value(&own("session.execution.succeeded"))),
+            ended(&parser.confirm_status(&probe, false)),
             [TurnStatus::Completed]
         );
+    }
+
+    #[test]
+    fn an_unverifiable_end_does_not_leave_the_thread_running_forever() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let probe = parser.turn_probe().unwrap();
+        let ambiguous =
+            json!({"type":"session.execution.succeeded","created":100,"data":{"sessionID":OWN}});
+        assert!(parser.push_value(&ambiguous).is_empty());
+        assert!(parser.status_failed(&probe).is_empty());
+        assert!(parser.status_failed(&probe).is_empty());
+        assert_eq!(ended(&parser.status_failed(&probe)), [TurnStatus::Failed]);
+        assert!(parser.turn_probe().is_none());
+    }
+
+    #[test]
+    fn durable_order_and_message_identity_outlive_the_clock() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(500);
+        let durable = |kind, seq: u64| {
+            json!({
+                "type":kind, "data":{"sessionID":OWN}, "created":100,
+                "durable":{"aggregateID":OWN,"seq":seq}
+            })
+        };
+        parser.push_value(&durable("session.execution.started", 20));
+        let text = |id: &str| {
+            json!({"type":"session.text.delta", "created":100,
+            "data":{"assistantMessageID":id,"delta":"hello"}})
+        };
+        assert_eq!(parser.push_value(&text("a")).len(), 1);
+        assert!(
+            parser
+                .push_value(&durable("session.execution.succeeded", 19))
+                .is_empty()
+        );
+        assert_eq!(
+            ended(&parser.push_value(&durable("session.execution.succeeded", 21))),
+            [TurnStatus::Completed]
+        );
+        parser.begin_send(100);
+        parser.push_value(&durable("session.execution.started", 23));
+        assert!(parser.push_value(&text("a")).is_empty());
+        assert!(
+            parser
+                .push_value(&durable("session.execution.succeeded", 21))
+                .is_empty()
+        );
+        assert_eq!(parser.push_value(&text("b")).len(), 1);
+        assert_eq!(
+            ended(&parser.push_value(&durable("session.execution.succeeded", 24))),
+            [TurnStatus::Completed]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_end_checks_status_and_recovers_a_reply_after_clock_rollback() {
+        let fake = fake(Arc::new(|path, _| match path {
+            "/api/event" => Reply::Events {
+                events: vec![connected(), own("session.execution.started"),
+                    ev("session.text.delta", json!({"sessionID":OWN,"assistantMessageID":"a","delta":"one"})),
+                    json!({"type":"session.execution.succeeded","created":50,"data":{"sessionID":OWN}})],
+                hold: true,
+            },
+            "/api/session/active" => Reply::Json(200, json!({"data":{}})),
+            "/api/session/ses_own/message" => page(vec![idle("succeeded", 50),
+                json!({"type":"assistant","id":"a","time":{"created":25},
+                    "content":[{"type":"text","text":"one two"}]})]),
+            _ => Reply::Json(200, json!({"data":[]})),
+        })).await;
+        let mut running = follow(&fake.url, Some(100));
+        let events = collect(&mut running.rx, Duration::from_secs(5), is_end).await;
+        assert_eq!(ended(&events), [TurnStatus::Completed]);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::TextDelta{text} if text == " two"))
+        );
+        assert!(fake.count("/api/session/active") >= 2);
     }
 
     #[test]

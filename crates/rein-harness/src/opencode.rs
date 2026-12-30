@@ -909,8 +909,9 @@ impl HarnessSession for OpenCodeSession {
         // endpoint (VT-8; there is no `session.summarize`). It runs as an
         // execution of its own and reports like one.
         if crate::compact_command(&input.text).is_some() {
-            let generation = lock(&self.parser).begin_send(chrono::Utc::now().timestamp_millis());
+            let generation = lock(&self.parser).begin_post(chrono::Utc::now().timestamp_millis());
             let result = self.post_compact(&session_id).await;
+            lock(&self.parser).posted();
             self.settle_early_stop(&session_id, &result).await;
             if result.is_err() {
                 lock(&self.parser).abandon_send(generation);
@@ -944,8 +945,9 @@ impl HarnessSession for OpenCodeSession {
 
         // The turn opens before the POST: its events can arrive before the
         // reply does, and a reconcile must know since when it runs.
-        let generation = lock(&self.parser).begin_send(chrono::Utc::now().timestamp_millis());
+        let generation = lock(&self.parser).begin_post(chrono::Utc::now().timestamp_millis());
         let result = self.post_prompt(&session_id, &body).await;
+        lock(&self.parser).posted();
         self.settle_early_stop(&session_id, &result).await;
         // A prompt that surely never arrived is put back by the daemon and
         // sent again: it still carries the session's start attachments.

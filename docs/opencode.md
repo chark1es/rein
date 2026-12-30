@@ -51,8 +51,12 @@ a turn's end, a permission question or reply text. rein handles that like this:
   never saw and removes cards OpenCode has dropped. Subagent sessions are caught up the same way.
 - **An idle session with no end is caught up too.** If OpenCode reports the session idle after a
   turn started but the end never arrived, rein reads the end from history.
-- **rein never guesses.** A turn ends only on an end found in history that is newer than the turn.
-  Without one, the turn stays open, and Stop and force stop still work.
+- **Late events stay with their turn.** rein checks the session sequence and execution or
+  message IDs, so setting the clock back does not hide a reply. If an end is ambiguous, rein
+  checks whether OpenCode is still running the session and looks up the saved result. After
+  three failed status checks it reports the uncertainty instead of claiming success.
+  While rein retrieves a missing reply after the execution ends, it declines new steers.
+  A Stop that overtakes a steer is repeated when OpenCode answers the write.
 
 ## When a turn ends
 
