@@ -57,7 +57,8 @@ against both active and retired sessions.
   request. A later import leaves the existing thread's name alone.
 
 rein scans both folders together and uses the newest copy of each session
-before applying project limits or retry order. A Codex rewind takes
+before applying project limits or retry order. A Claude file with only
+sidechain or setup records cannot hide the main conversation. A Codex rewind takes
 precedence over the original when their write times are equal. If a rewind
 cannot be imported, rein leaves the session unclaimed. Repair the rewind
 and try again. This prevents discarded turns from returning.

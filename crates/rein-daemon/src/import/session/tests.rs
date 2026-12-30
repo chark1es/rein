@@ -1379,3 +1379,27 @@ async fn a_removed_linked_worktree_does_not_hide_the_last_usable_folder() {
     assert_eq!(Path::new(&meta.workspace_path), f.workspace);
     f.manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn an_invisible_claude_sidechain_cannot_claim_the_main_transcripts_id() {
+    let f = Fixture::new().await;
+    let main = f.claude("main", Some("shared"), "Main request", 200);
+    write(
+        &main.with_file_name("side.jsonl"),
+        &[serde_json::json!({
+            "type":"user", "sessionId":"shared", "isSidechain":true,
+            "cwd":f.workspace, "message":{"content":"Side request"}
+        })],
+        10,
+    );
+    let page = f.page(0, 10).await;
+    assert_eq!(ids(&page), ["shared"]);
+    assert_eq!(page.sessions[0].title.as_deref(), Some("Main request"));
+    assert_eq!(
+        f.find(Some("shared")).await.unwrap().file.candidate.path,
+        main
+    );
+    f.import_project().await;
+    assert_eq!(f.import.status().await.unwrap().imported, 1);
+    f.manager.shutdown().await;
+}

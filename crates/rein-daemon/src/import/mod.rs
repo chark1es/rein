@@ -1831,6 +1831,13 @@ fn examine(
         }
         ImportSource::Codex => codex::peek(&candidate.path, &bytes),
     });
+    // Claude sidechains share the main transcript's id. An invisible
+    // copy must not reserve it. Codex rewinds supersede even on failure.
+    if candidate.source == ImportSource::ClaudeCode
+        && peek.as_ref().is_ok_and(|head| !head.has_visible)
+    {
+        return Examined::Hidden;
+    }
     // Use the native filename only to withhold older revisions when a
     // damaged rewind cannot even supply its header. Never claim by that name.
     let session = peek
