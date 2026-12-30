@@ -11,6 +11,7 @@ import { errorWords } from "@/lib/client/errors";
 import { activeLocale, formatNumber } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { useApp } from "@/lib/store/appStore";
+import { frontOwner } from "@/lib/store/pageOwner";
 
 import { formatBytes } from "../attachments/upload";
 import {
@@ -219,7 +220,12 @@ export function LocalSpeechGroup() {
   const error = useLocalSpeech((state) => state.error);
   const picked = useLocalSpeech(pickedSpeechModel);
   const busy = useLocalSpeech((state) => state.busy);
-  const [removing, setRemoving] = useState<LocalSpeechModel | null>(null);
+  const owner = useApp(() => frontOwner());
+  const [removal, setRemoval] = useState<{ owner: string; model: LocalSpeechModel } | null>(null);
+  const removing = removal?.owner === owner ? removal.model : null;
+  useEffect(() => {
+    if (removal && removal.owner !== owner) setRemoval(null);
+  }, [owner, removal]);
 
   const running = Boolean(view?.download);
   useEffect(() => {
@@ -274,7 +280,7 @@ export function LocalSpeechGroup() {
               key={model.id}
               model={model}
               view={view}
-              onRemove={() => setRemoving(model)}
+              onRemove={() => setRemoval({ owner, model })}
             />
           ))
         : null}
@@ -288,6 +294,7 @@ export function LocalSpeechGroup() {
       ) : null}
       <ConfirmDialog
         open={removing !== null}
+        about={owner}
         title={t("localSpeech.removeTitle", { model: removing?.name ?? "" })}
         description={joinSentences([
           removing?.state === "absent"
@@ -301,10 +308,10 @@ export function LocalSpeechGroup() {
         ])}
         confirmLabel={t("common:remove")}
         onOpenChange={(open) => {
-          if (!open) setRemoving(null);
+          if (!open) setRemoval(null);
         }}
         onConfirm={() => {
-          if (removing) void removeSpeechModel(removing);
+          if (removing && owner === frontOwner()) void removeSpeechModel(removing);
         }}
       />
     </div>
