@@ -65,7 +65,6 @@ import {
   type QuickLabel,
   resolveQuickAction,
   sameDestination,
-  stillChanged,
   unreadAction,
   unreadMenu,
 } from "./logic";
@@ -549,11 +548,12 @@ function ThreadGitActions({
       const sent = sentCommitDraft(threadId);
       // The button takes every file and writes the message itself. Files left
       // out in the panel are left out of the next commit, whoever starts it, on
-      // whatever branch: the panel shows them, and carries on from there.
+      // whatever branch: the panel shows them, and carries on from there. One
+      // that is not among the changes counts too, as it can be by the commit.
       if (
         options.message === undefined &&
         CHAIN_STEPS[action].includes("commit") &&
-        stillChanged(pinned, sent.draft?.excluded ?? []).length > 0
+        (sent.draft?.excluded.length ?? 0) > 0
       ) {
         ask({ kind: "message", action, status: pinned, forge: pinnedForge, leftOut: true });
         return;

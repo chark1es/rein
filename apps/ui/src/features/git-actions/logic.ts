@@ -766,7 +766,11 @@ export function commitSelection(
   const out = new Set(excluded);
   const chosen = [...offered].filter((path) => !out.has(path));
   const every = chosen.length === offered.size;
-  if (every && (out.size === 0 || chosen.length === 0)) return all;
+  if (every && out.size === 0) return all;
+  // Nothing is there now, and what was taken out can be by the time of a commit.
+  if (every && chosen.length === 0) {
+    return includeUnstaged ? { ...all, paths: [], none: true } : all;
+  }
   const chosenSet = new Set(chosen);
   const renamedFrom = renames
     .filter((rename) => chosenSet.has(rename.to))
@@ -797,18 +801,21 @@ export function commitSelection(
 
 /**
  * The files taken out of the commit that {@link commitSelection} cannot keep out
- * of it, because nothing can be chosen from what the daemon sent. Its
- * `paths: null` would then take them along with everything else, so while there
- * are any, nothing may be committed or described.
+ * of it, because nothing can be chosen from what the daemon sent, or the others
+ * cannot be named. Its `paths: null` would then take them along with everything
+ * else, those too that are not among the changes just now, so while there are any,
+ * nothing may be committed or described.
  */
 export function lostExclusions(
   status: GitThreadStatus,
   includeUnstaged: boolean,
   excluded: readonly string[],
 ): readonly string[] {
-  if (excluded.length === 0 || commitSelection(status, includeUnstaged, excluded).selectable) {
-    return [];
-  }
+  if (excluded.length === 0) return [];
+  const { selectable, paths } = commitSelection(status, includeUnstaged, excluded);
+  // With everything on offer, git stages what is there when it looks.
+  if (paths === null && includeUnstaged) return excluded;
+  if (selectable) return [];
   const offered = [status.staged, ...(includeUnstaged ? [status.unstaged, status.untracked] : [])];
   if (offered.some((set) => set.truncated)) return excluded;
   return excluded.filter((path) => offered.some((set) => set.paths.includes(path)));

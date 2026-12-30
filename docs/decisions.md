@@ -22616,8 +22616,10 @@ every push, including on Windows. Hooks see the ID as the source ref.
 9. **A file left out is never taken without a word.** A list cut short, or an
    older daemon, gives no way to name the rest of the files. The commit and the
    generated message then wait, and the person goes back to the staged files or
-   takes everything on purpose. The header's button takes every file, so it
-   opens the panel while anything that changed is left out.
+   takes everything on purpose. The same goes for a file that is not among
+   the changes just now, where the others cannot be named: it can be back by the
+   time Git looks. The header's button takes every file, so it opens the panel
+   for as long as anything is left out, changed just now or not.
 10. **A lost answer is no look.** After a push, a commit or an opened pull
    request nobody confirmed, the status is read again like a hint: another
    branch, commit or remote waits for **Look again**, and the text written for

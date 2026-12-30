@@ -385,8 +385,9 @@ changes.
 A file you left out is never taken without a word. When the list is cut short,
 or the daemon is too old to take a choice, **Commit** and **Generate** wait:
 go back to **Only staged files**, when those are all listed, or **Take every
-file**. The git button commits everything, so while a changed file is left out
-it opens the panel instead, and the rest of its steps run from there.
+file**. The git button commits everything, so while a file is left out it opens
+the panel instead, and the rest of its steps run from there. That holds for a
+file that has no changes just now as well: it can have some again by the commit.
 
 A commit forgets the message and the choice it was sent with. What you type
 while it runs is kept for the next one, and so is a message in the panel when
