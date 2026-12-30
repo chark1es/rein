@@ -121,6 +121,7 @@ struct DiffPolicy {
     renames: Renames,
     /// `core.autocrlf` is `true` or `input`: any text file may be converted.
     autocrlf: bool,
+    reuse: bool,
 }
 
 impl DiffPolicy {
@@ -129,6 +130,7 @@ impl DiffPolicy {
     const UNKNOWN: Self = Self {
         renames: Renames::On,
         autocrlf: true,
+        reuse: false,
     };
 
     fn read(dir: &Path, limit: Duration) -> Self {
@@ -136,7 +138,7 @@ impl DiffPolicy {
         config.args([
             "config",
             "--get-regexp",
-            r"^(diff\.renames|core\.autocrlf)$",
+            r"^(diff\.renames|core\.(autocrlf|checkstat|trustctime))$",
         ]);
         match run_raw_command(&mut config, limit) {
             Ok((status, stdout, _)) if status.success() => {
@@ -155,6 +157,7 @@ impl DiffPolicy {
         let mut policy = Self {
             renames: Renames::On,
             autocrlf: false,
+            reuse: true,
         };
         for line in text.lines() {
             let (key, value) = match line.split_once(' ') {
@@ -169,6 +172,10 @@ impl DiffPolicy {
                         Some(value) if config_false(value) => Renames::Off,
                         _ => Renames::On,
                     };
+                }
+                "core.checkstat" if lower.as_deref() != Some("default") => policy.reuse = false,
+                "core.trustctime" if lower.as_deref().is_some_and(config_false) => {
+                    policy.reuse = false
                 }
                 "core.autocrlf" => {
                     policy.autocrlf = match lower.as_deref() {
@@ -458,7 +465,7 @@ fn refresh(dir: &Path, budget: Duration, publish: bool) -> Option<ReadIndex> {
     // A filesystem without hard links (FAT, some network shares) gets a
     // copy: still private, but it is never swapped in. A link is the same
     // file as the index, so it is the version it was linked from.
-    let cached = if publish {
+    let cached = if publish || !policy.reuse {
         None
     } else {
         seed(&index, &read.path)
@@ -498,6 +505,7 @@ fn refresh(dir: &Path, budget: Duration, publish: bool) -> Option<ReadIndex> {
     if publish && let (true, Some(Some(stamp))) = (read.refreshed, linked) {
         save_refresh(dir, &index, stamp, &read.path, left());
     } else if !publish
+        && policy.reuse
         && read.refreshed
         && let Some((source, initial)) =
             cached.or_else(|| linked.flatten().map(|stamp| (stamp, stamp)))
@@ -576,6 +584,25 @@ fn entries(dir: &Path, index: &Path, limit: Duration) -> Option<Vec<u8>> {
         Ok((status, stdout, _)) if status.success() => Some(stdout),
         _ => None,
     }
+}
+
+// Unlike ls-files --stage, an intent-to-add entry is absent from this
+// diff. Together the two views distinguish it from a staged empty blob.
+fn visible(dir: &Path, index: &Path, limit: Duration) -> Option<Vec<u8>> {
+    let mut diff = command(dir);
+    diff.env("GIT_INDEX_FILE", index).args([
+        "diff",
+        "--cached",
+        "--ita-invisible-in-index",
+        "--no-renames",
+        "--raw",
+        "--no-abbrev",
+        "--no-relative",
+        "--ignore-submodules=none",
+        "-z",
+    ]);
+    let (status, bytes, _) = run_raw_command(&mut diff, limit).ok()?;
+    status.success().then_some(bytes)
 }
 
 /// A private name for one version of an index: a hard link, or a copy with
@@ -1064,7 +1091,20 @@ impl IndexBackup {
         let Some(current) = entries(dir, &self.index, left()) else {
             return Restore::Failed;
         };
+        let Some(visible_now) = visible(dir, &self.index, left()) else {
+            return Restore::Failed;
+        };
         let partial = if expected == observed && expected == current {
+            if self
+                .expected
+                .as_ref()
+                .and_then(|copy| visible(dir, &copy.0, left()))
+                .as_ref()
+                != Some(&visible_now)
+                || visible(dir, &staged.0, left()).as_ref() != Some(&visible_now)
+            {
+                return Restore::Changed;
+            }
             None
         } else {
             let Some(candidate) = self.before.as_ref().and_then(|before| {
@@ -1109,6 +1149,7 @@ impl IndexBackup {
         if Stamp::of(&self.index).ok() != Some(now)
             || index_path(dir, left()).as_deref() != Some(self.index.as_path())
             || entries(dir, &self.index, left()).as_ref() != Some(&current)
+            || visible(dir, &self.index, left()).as_ref() != Some(&visible_now)
             || !unchanged()
         {
             let _ = std::fs::remove_file(&lock);
@@ -1650,6 +1691,23 @@ mod tests {
             before,
             "the checkout's index was written"
         );
+    }
+
+    #[test]
+    fn reduced_stat_checks_cannot_hide_a_same_size_replacement() {
+        for (key, value) in [("core.checkStat", "minimal"), ("core.trustctime", "false")] {
+            let dir = touched_repo();
+            let repo = dir.path();
+            let read = || {
+                let index = private_index(repo, Duration::from_secs(10)).unwrap();
+                unstaged(repo, Some(index.path()))
+            };
+            assert_eq!(read(), "b.txt");
+            run(repo, ["config", key, value]).unwrap();
+            std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+            touch(&repo.join("a.txt"));
+            assert_eq!(read(), "a.txt\nb.txt");
+        }
     }
 
     #[cfg(unix)]

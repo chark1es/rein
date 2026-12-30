@@ -3782,6 +3782,23 @@ mod lock_retry_unix {
         );
     }
 
+    #[test]
+    fn an_ssh_hangup_alone_leaves_one_unconfirmed_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_git(
+            dir.path(),
+            100,
+            128,
+            "fatal: the remote end hung up unexpectedly",
+        );
+        let error = with_git(fake, || push(dir.path())).unwrap_err();
+        assert_eq!(calls(dir.path()).len(), 1);
+        assert!(
+            error.to_string().contains("may or may not have reached"),
+            "{error}"
+        );
+    }
+
     /// git's own refusal over a held lock is a Locked error; the same text
     /// from a failing pre-push hook (exit 1) is the push's failure.
     #[test]
@@ -4364,6 +4381,30 @@ fn staging_that_lands_before_reins_own_is_kept() {
         backup.restore(repo.path(), limit, || true),
         git::Restore::Changed
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hook_replacing_a_staged_empty_file_with_intent_to_add_keeps_its_intent() {
+    let repo = Repo::new();
+    repo.write("new", "");
+    install_hook(
+        &repo,
+        "pre-commit",
+        "git rm -q --cached new && git add -N new; exit 1",
+    );
+    commit_blocking(repo.path(), "Rejected", true, None).unwrap_err();
+    assert_eq!(repo.git(&["ls-files", "new"]), "new");
+    assert_eq!(
+        repo.git(&[
+            "diff",
+            "--cached",
+            "--ita-invisible-in-index",
+            "--name-only"
+        ]),
+        ""
+    );
+    assert_eq!(repo.git(&["diff", "--name-only"]), "new");
 }
 
 #[cfg(unix)]

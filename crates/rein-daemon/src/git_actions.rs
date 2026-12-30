@@ -3491,7 +3491,18 @@ fn push_result(output: Result<git::RawOutput, String>) -> Result<(), GitActionEr
     }
     match combined(output) {
         (true, _stdout, _stderr) => Ok(()),
-        (false, _stdout, stderr) if git::transfer_dropped(&stderr) => {
+        (false, _stdout, stderr)
+            if git::transfer_dropped(&stderr)
+                || stderr.lines().any(|line| {
+                    matches!(
+                        line.trim(),
+                        "fatal: the remote end hung up unexpectedly"
+                            | "fatal: remote end hung up unexpectedly"
+                            | "remote end hung up unexpectedly"
+                            | "the remote end hung up unexpectedly"
+                    )
+                }) =>
+        {
             Err(GitActionError::Git(format!(
                 "the connection broke off during the push, so it may or may not have reached the remote; check the remote branch before pushing again: {}",
                 tail(&rein_forge::redact(&redact_url_credentials(&stderr)))
