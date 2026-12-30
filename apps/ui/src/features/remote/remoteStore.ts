@@ -1729,13 +1729,23 @@ function readMachinesAgain(): void {
 }
 
 /**
+ * The record of the machine in use, while it names this tab's. All tabs share it,
+ * and writing it makes its machine this tab's: another tab's is that tab's to keep.
+ */
+function ownActiveRemote(): ActiveRemote | null {
+  const active = readActiveRemote();
+  const own = getRemoteState().activeMachineId;
+  return active !== null && own !== null && own !== active.machineId ? null : active;
+}
+
+/**
  * Keeps the addresses of the machine in use current. The transport reads them
  * again on every re-dial (ADR-091), so a daemon that moved to a new address
  * is reached without a reconnect. Only the addresses change here: the rest of
  * the record (key, name, presence) has its own writers.
  */
 export function refreshActiveAddresses(machines: readonly MachineSummary[]): void {
-  const active = readActiveRemote();
+  const active = ownActiveRemote();
   if (!active) return;
   const machine = machines.find((candidate) => candidate.id === active.machineId);
   if (!machine) return;
@@ -1763,7 +1773,7 @@ function followTrustedKey(
   devices: ConnectDevice[],
 ): void {
   if (mockFixtures) return;
-  const active = readActiveRemote();
+  const active = ownActiveRemote();
   if (!active || !sameConnectUrl(active.connectUrl, client.connectUrl)) return;
   const machine = machines.find((candidate) => candidate.id === active.machineId);
   if (machine?.account_trusted !== true) return;

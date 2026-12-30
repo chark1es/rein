@@ -39,7 +39,7 @@ import {
   withHostEnabled,
 } from "@/lib/host-switch";
 import { memoryStorage } from "@/lib/platform/storageNamespace";
-import { type ActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
+import { type ActiveRemote, readActiveRemote } from "./active";
 import {
   activateMachine,
   getRemoteState,
@@ -248,12 +248,20 @@ describe("a host switched off elsewhere", () => {
   it("leaves another tab's computer alone when this one's is switched off", async () => {
     signedIn(true);
     vi.stubGlobal("window", { localStorage: memoryStorage() });
-    writeActiveRemote({ ...ACTIVE, machineId: "machine-other" });
+    // As another tab leaves it: this one is not told, and stays on its own.
+    window.localStorage.setItem(
+      "rein.remote.active",
+      JSON.stringify({ ...ACTIVE, machineId: "machine-other" }),
+    );
+    // That computer moved to another address, which is that tab's to follow.
+    const other = { ...ATLAS, id: "machine-other", addresses: ["10.0.0.9:47800"] };
     try {
-      setConnectClient(fakeClient([withHostEnabled(ATLAS, "host-atlas", false)]) as never);
+      const off = withHostEnabled(ATLAS, "host-atlas", false);
+      setConnectClient(fakeClient([off, other]) as never);
       expect(await refreshMachines()).toBe(true);
       expect(host.released).toEqual([`machine:${ATLAS.id}`]);
       expect(readActiveRemote()?.machineId).toBe("machine-other");
+      expect(getRemoteState().activeMachineId).toBeNull();
       expect(host.forgotten).toEqual([]);
     } finally {
       vi.unstubAllGlobals();
