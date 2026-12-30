@@ -915,6 +915,17 @@ pub struct StoredQueuedMessage {
     pub scheduled: Option<ScheduledRun>,
 }
 
+impl StoredQueuedMessage {
+    /// Trying a possibly delivered row again needs a decision made after
+    /// seeing its warning, even when the words have not changed.
+    pub(crate) fn set_delivery_unknown(&mut self, unknown: bool) {
+        if self.message.delivery_unknown != unknown {
+            self.message.delivery_unknown = unknown;
+            self.message.revision = self.message.revision.saturating_add(1);
+        }
+    }
+}
+
 /// One run of a scheduled task that continues a thread (ADR-268).
 ///
 /// A run can wait behind somebody else's turn and messages, so it names its

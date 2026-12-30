@@ -1607,7 +1607,7 @@ pub struct QueuedMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub client_message_id: Option<String>,
-    /// Changes on edits, independently of other messages or a daemon restart.
+    /// Changes on edits or delivery warnings, independently of other messages or a restart.
     #[serde(default)]
     #[ts(as = "Option<u32>", optional)]
     pub revision: u32,

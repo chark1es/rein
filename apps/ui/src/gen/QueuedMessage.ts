@@ -15,7 +15,7 @@ message_id: QueuedMessageId,
  */
 client_message_id?: string, 
 /**
- * Changes on edits, independently of other messages or a daemon restart.
+ * Changes on edits or delivery warnings, independently of other messages or a restart.
  */
 revision?: number, 
 /**

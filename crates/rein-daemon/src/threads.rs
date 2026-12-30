@@ -6117,7 +6117,7 @@ impl ThreadRecord {
     /// before anything that follows. `hold` keeps it out of the promotion
     /// the same settlement makes.
     fn restore_goal_control(&mut self, mut control: StoredQueuedMessage, hold: bool) {
-        control.message.delivery_unknown = false;
+        control.set_delivery_unknown(false);
         if hold {
             self.held_promotions
                 .push(control.message.message_id.clone());
@@ -6305,7 +6305,7 @@ impl ThreadRecord {
         // A rewind may have surfaced the same text already.
         self.drop_queued_row(message_id);
         let mut row = claim.message;
-        row.message.delivery_unknown = true;
+        row.set_delivery_unknown(true);
         restore_queue_item(self, claim.index as usize, row);
         self.note_queue_change();
         true
@@ -6435,7 +6435,7 @@ impl ThreadRecord {
             QueuedClaimState::Sending if promoted_from_queue => {
                 let index = (claim.index as usize).min(self.meta.queued.len());
                 let mut message = claim.message;
-                message.message.delivery_unknown = true;
+                message.set_delivery_unknown(true);
                 self.meta.queued.insert(index, message);
                 self.note_queue_change();
                 true
@@ -6488,7 +6488,7 @@ impl ThreadRecord {
                 continue;
             }
             let mut message = claim.message;
-            message.message.delivery_unknown = true;
+            message.set_delivery_unknown(true);
             let index = (claim.index as usize).min(self.meta.queued.len());
             self.meta.queued.insert(index, message);
             changed = true;
@@ -6580,7 +6580,7 @@ impl ThreadRecord {
                         self.restore_goal_control(claim.message, false);
                     } else {
                         let mut message = claim.message;
-                        message.message.delivery_unknown = true;
+                        message.set_delivery_unknown(true);
                         let index = (claim.index as usize).min(self.meta.queued.len());
                         self.meta.queued.insert(index, message);
                     }
@@ -6624,7 +6624,7 @@ impl ThreadRecord {
                 }
                 QueuedClaimState::Sending => {
                     let mut message = claim.message;
-                    message.message.delivery_unknown = true;
+                    message.set_delivery_unknown(true);
                     self.meta.queued.insert(index, message);
                 }
                 QueuedClaimState::Delivered => continue,
@@ -13885,7 +13885,7 @@ impl ThreadManager {
                                     .claimed
                                     .retain(|entry| entry.message.message.message_id != message_id);
                                 let mut message = claim;
-                                message.message.delivery_unknown = true;
+                                message.set_delivery_unknown(true);
                                 let index = (index as usize).min(record.meta.queued.len());
                                 record.meta.queued.insert(index, message);
                                 record.note_queue_change();
@@ -14018,7 +14018,7 @@ impl ThreadManager {
                             .claimed
                             .retain(|entry| entry.message.message.message_id != message_id);
                         let mut message = claim;
-                        message.message.delivery_unknown = true;
+                        message.set_delivery_unknown(true);
                         let index = (index as usize).min(record.meta.queued.len());
                         record.meta.queued.insert(index, message);
                         record.note_queue_change();
@@ -15276,7 +15276,7 @@ impl ThreadManager {
                         .claimed
                         .retain(|claim| &claim.message.message.message_id != message_id);
                     let mut row = message;
-                    row.message.delivery_unknown = true;
+                    row.set_delivery_unknown(true);
                     restore_queue_item(&mut record, index, row);
                     record.note_queue_change();
                     if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
@@ -15401,7 +15401,7 @@ impl ThreadManager {
                         .claimed
                         .retain(|claim| &claim.message.message.message_id != message_id);
                     let mut row = message.clone();
-                    row.message.delivery_unknown = true;
+                    row.set_delivery_unknown(true);
                     restore_queue_item(&mut record, index, row);
                     record.note_queue_change();
                     if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
@@ -15498,7 +15498,7 @@ impl ThreadManager {
         // message of its own, and a client that keys messages by item id would
         // hide it behind the first.
         if message.message.delivery_unknown {
-            message.message.delivery_unknown = false;
+            message.set_delivery_unknown(false);
             message.item_id = None;
         }
         record.meta.claimed.push(QueuedClaim {
@@ -15616,7 +15616,7 @@ impl ThreadManager {
         // so it drops the item id the first one named: a client that keys
         // messages by item id would otherwise hide it behind the first.
         if item.message.delivery_unknown {
-            item.message.delivery_unknown = false;
+            item.set_delivery_unknown(false);
             item.item_id = None;
         }
         record.meta.queued.insert(0, item);
@@ -22021,7 +22021,7 @@ impl Inner {
             .claimed
             .retain(|entry| &entry.message.message.message_id != message_id);
         let mut row = message;
-        row.message.delivery_unknown = true;
+        row.set_delivery_unknown(true);
         restore_queue_item(record, claim.index as usize, row);
         record.note_queue_change();
         if let Err(error) = self.emit(record, Vec::new(), Vec::new()).await {
@@ -60087,6 +60087,15 @@ mod tests {
     /// message's index, so the claim's copy is the only safe text to send.
     #[tokio::test]
     async fn a_steer_sends_the_text_the_person_saved_not_the_copy_it_read() {
+        steer_during_edit(None).await;
+    }
+
+    #[tokio::test]
+    async fn a_versioned_steer_checks_again_when_it_claims_the_message() {
+        steer_during_edit(Some(0)).await;
+    }
+
+    async fn steer_during_edit(expected_revision: Option<u32>) {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, steers) = FakeHarness::with_events(running_script())
             .with_kind(HarnessKind::Codex)
@@ -60117,12 +60126,13 @@ mod tests {
             let turn_id = created.turn_id.clone();
             async move {
                 manager
-                    .queue_message(
+                    .queue_message_at(
                         &thread_id,
                         &message_id,
                         QueueAction::SendNow {
                             turn_id: Some(turn_id),
                         },
+                        expected_revision,
                     )
                     .await
             }
@@ -60149,7 +60159,23 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         pause.resume.notify_one();
-        sending.await.expect("send task").expect("steer");
+        let result = sending.await.expect("send task");
+        if expected_revision.is_some() {
+            assert!(matches!(result, Err(ManagerError::Conflict(_))));
+            assert!(steers.texts().is_empty());
+            assert_eq!(
+                manager
+                    .thread_queue(&created.thread_id, 0)
+                    .await
+                    .unwrap()
+                    .queued[0]
+                    .text,
+                "edited"
+            );
+            manager.shutdown().await;
+            return;
+        }
+        result.expect("steer");
         steers.wait_for(1).await;
         assert_eq!(
             steers.texts(),
@@ -60824,6 +60850,17 @@ mod tests {
             [("go left", true)],
             "a queued steer without a transcript row vanished"
         );
+        assert!(matches!(
+            manager
+                .queue_message_at(
+                    &created.thread_id,
+                    &message_id,
+                    QueueAction::SendNow { turn_id: None },
+                    Some(0)
+                )
+                .await,
+            Err(ManagerError::Conflict(_))
+        ));
 
         manager.shutdown().await;
         drop(manager);
