@@ -5,6 +5,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetModelStoreForTests } from "@/features/models/modelStore";
 import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
+import { noteTurnMode } from "@/lib/store/turnModes";
 import { installPopupStubs } from "@/test/popups";
 import { ThreadControls } from "./ThreadControls";
 
@@ -271,6 +272,40 @@ describe("ThreadControls", () => {
       fireEvent.click(screen.getByRole("menuitemradio", { name: "Plan" }));
       expect(trigger()?.getAttribute("aria-hidden")).toBe("true");
       expect(announced()).toEqual(["Changing to Plan…"]);
+    });
+
+    it("goes on naming the mode the running turn may still have, once the change is saved", () => {
+      const before = summary({
+        thread_id: "th_turn",
+        harness: "codex",
+        runtime_mode: "full_access",
+        agent_state: "thinking",
+        active_turn_id: "turn_1",
+      });
+      const after = { ...before, runtime_mode: "approval_required" as const };
+      noteTurnMode("th_turn", before);
+      const { rerender } = render(<ThreadControls summary={before} />);
+      act(() => noteTurnMode("th_turn", after));
+      rerender(<ThreadControls summary={after} />);
+      expect(named()).toBe("Permissions: Full access · Approval required from the next turn");
+      expect(trigger()?.textContent).toBe("Full access");
+      // Nothing is on its way, so nothing is busy.
+      expect(trigger()?.querySelector(".q-spin")).toBeNull();
+      press(permissionTrigger());
+      expect(document.querySelector("[data-asked-mode]")?.textContent).toBe(
+        "Approval required from the next turn",
+      );
+      const checked = (name: string) =>
+        screen.getByRole("menuitemradio", { name }).getAttribute("aria-checked");
+      expect([checked("Full access"), checked("Approval required")]).toEqual(["true", "false"]);
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "Full access" }));
+      expect(mock.actions.setThreadRuntimeMode).toHaveBeenCalledWith("th_turn", "full_access");
+
+      const { active_turn_id: _over, ...rest } = after;
+      const idle = { ...rest, agent_state: "done" as const };
+      act(() => noteTurnMode("th_turn", idle));
+      rerender(<ThreadControls summary={idle} />);
+      expect(trigger()?.getAttribute("data-next")).toBeNull();
     });
 
     it("goes when the computer refuses it, and when the thread said it first", async () => {

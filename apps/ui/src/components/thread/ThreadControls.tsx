@@ -150,7 +150,7 @@ export function ThreadControls({
     pickEffort,
     pickFast,
   } = useThreadModelChoice(summary);
-  const { mode, asked: askedMode, ask: askForMode } = useModeChange(summary);
+  const { mode, asked: askedMode, next: nextMode, ask: askForMode } = useModeChange(summary);
   const switching = choice.key !== providerKey;
   const preview = switching || choice.model !== summary.model ? choice.model : null;
   // A label only: what the session reported running (an agent's own model
@@ -385,8 +385,9 @@ export function ThreadControls({
         modes={modes}
         value={mode}
         pending={askedMode}
-        // Back to the mode in force is a choice too while another is on its way.
-        allowReselect={askedMode !== null}
+        next={nextMode}
+        // Back to the mode in force is a choice too while another is to come.
+        allowReselect={askedMode !== null || nextMode !== null}
         // Quiet unless it differs from the mode new threads start in.
         showLabel={permission === "full" && mode !== threadSettings.defaultPermissionMode}
         hiddenTrigger={permission === "hidden"}

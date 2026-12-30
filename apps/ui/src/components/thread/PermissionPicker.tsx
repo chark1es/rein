@@ -68,6 +68,7 @@ export function PermissionPicker({
   modes,
   value,
   pending,
+  next = null,
   onChange,
   allowReselect = false,
   showLabel = true,
@@ -89,6 +90,11 @@ export function PermissionPicker({
    * dashed line goes round it, and the tip and the menu name the mode.
    */
   pending?: RuntimeMode | null;
+  /**
+   * The mode the thread has, which the running turn may not have taken up: it
+   * counts from the next turn. Shown as `pending` is, but nothing is busy.
+   */
+  next?: RuntimeMode | null;
   onChange: (mode: RuntimeMode) => void;
   /** Drafts can turn the checked fallback or default into an explicit choice. */
   allowReselect?: boolean;
@@ -114,7 +120,13 @@ export function PermissionPicker({
   const [preview, setPreview] = useState<RuntimeMode | null>(null);
   const shown = preview ?? value;
   const Icon = MODE_ICONS[value] ?? HandIcon;
-  const changing = pending ? t("controls.changingTo", { mode: modeLabel(pending) }) : null;
+  /** What is to come after the mode in force, by its name. */
+  const coming = pending ?? next;
+  const changing = pending
+    ? t("controls.changingTo", { mode: modeLabel(pending) })
+    : next
+      ? t("controls.fromNextTurn", { mode: modeLabel(next) })
+      : null;
   const name = [`${t("controls.permissions")}: ${modeLabel(value)}`, changing]
     .filter(Boolean)
     .join(" · ");
@@ -147,6 +159,7 @@ export function PermissionPicker({
           aria-hidden={hiddenTrigger ? true : undefined}
           data-permission-trigger=""
           data-pending={pending ?? undefined}
+          data-next={(!pending && next) || undefined}
         >
           {/* The same size as the icon it stands in for: nothing beside it moves. */}
           {pending ? (
@@ -171,17 +184,17 @@ export function PermissionPicker({
         {...(hiddenTrigger ? { finalFocus: () => focusBack(focusedBefore.current) } : {})}
       >
         <div className="grid gap-1.5 px-2 pt-1 pb-1.5">
-          {/* One line either way, so the row under it stays put. */}
-          <div className="flex h-4 items-center gap-1 text-xs font-medium text-muted-foreground">
-            {pending ? (
+          {/* One line while a change is on its way, so the row under it stays put. */}
+          <div className="flex min-h-4 items-center gap-1 text-xs font-medium text-muted-foreground">
+            {coming ? (
               <>
                 <ArrowRightIcon
                   className="size-3 shrink-0 rtl:rotate-180"
                   strokeWidth={1.5}
                   aria-hidden
                 />
-                <span className="truncate font-normal" data-asked-mode="">
-                  {modeLabel(pending)}
+                <span className={cn("font-normal", pending && "truncate")} data-asked-mode="">
+                  {pending ? modeLabel(pending) : changing}
                 </span>
               </>
             ) : (
@@ -208,7 +221,7 @@ export function PermissionPicker({
                       value={mode.value}
                       label={mode.label}
                       aria-label={mode.label}
-                      aria-describedby={`${mode.value === pending ? `${descriptionId}-changing ` : ""}${descriptionId}-${mode.value}`}
+                      aria-describedby={`${mode.value === coming ? `${descriptionId}-changing ` : ""}${descriptionId}-${mode.value}`}
                       closeOnSelect
                       onPointerEnter={() => setPreview(mode.value)}
                       onPointerLeave={() => setPreview(null)}
@@ -217,7 +230,7 @@ export function PermissionPicker({
                       className={cn(
                         "flex h-7 flex-1 cursor-default items-center justify-center rounded-sm text-muted-foreground outline-none phone:h-10",
                         "data-checked:bg-card data-checked:text-foreground data-checked:shadow-[inset_0_0_0_1px_var(--input)]",
-                        mode.value === pending &&
+                        mode.value === coming &&
                           "text-foreground outline-1 -outline-offset-1 outline-input outline-dashed",
                         "data-highlighted:text-foreground not-data-checked:data-highlighted:bg-accent",
                         "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring focus-visible:outline-solid",

@@ -144,6 +144,7 @@
     "permissions": "Permisos",
     "permissionMode": "Modo de permisos",
     "changingTo": "Cambiando a {{mode}}…",
+    "fromNextTurn": "{{mode}} desde el siguiente turno",
     "agentManagesMode": "{{mode}} · el agente gestiona su propio modo.",
     "effort": "Esfuerzo de razonamiento",
     "speed": "Velocidad",

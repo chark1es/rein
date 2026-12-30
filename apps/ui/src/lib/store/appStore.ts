@@ -213,6 +213,7 @@ import { forgetRefusedSend, noteRefusedSend, resetRefusedSendsForTests } from ".
 import { forgetStreamPlaces } from "./streamPlaces";
 import { mergeThreadList } from "./threadList";
 import { inTurn } from "./threadTurns";
+import { watchTurnModes } from "./turnModes";
 
 export type Theme = "light" | "dark" | "system";
 
@@ -763,6 +764,7 @@ function createStore(initial: AppState): Store {
 }
 
 export const store = createStore(createInitialState());
+watchTurnModes(store);
 
 export function useApp<T>(selector: (state: AppState) => T): T {
   return useSyncExternalStore(
