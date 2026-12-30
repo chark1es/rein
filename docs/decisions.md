@@ -23221,11 +23221,12 @@ A forge request after a push retains its own time allowance.
 
 For a rejected commit, compare four versions of the index. Start with the
 original, predict what add would stage without hooks, then inspect the real
-post-add result and the latest index. With no rejecting hooks, each staging
-batch pays for a config probe and two path lookups, then one real add.
-With pre-commit, prepare-commit-msg, commit-msg or configured hooks, add
-one configuration read and one private add per batch. Check the real index
-again before staging. Make external filters unavailable and required for
+post-add result and the latest index. With no staging or rejecting hooks,
+use the post-add result as the prediction. Each batch pays for a config
+probe and two path lookups, then one real add. With post-index-change,
+pre-commit, prepare-commit-msg, commit-msg or configured hooks, add one
+configuration read and one private add per batch from then on. Check the
+real index again before staging. Make external filters unavailable and required for
 the prediction so only the real add runs them. If Git needs a filter, leave
 the index alone after failure.
 Keep newer staging. Restore only unambiguous entries on a private copy with

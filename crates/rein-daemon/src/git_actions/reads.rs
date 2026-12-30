@@ -62,6 +62,11 @@ pub(super) fn wait_for_index(workspace: &Path) -> Result<(), GitActionError> {
     let Some(index) = super::git::index_path(workspace, super::STATUS_TIMEOUT) else {
         return Ok(());
     };
+    wait_for_lock(&index)
+}
+
+/// A network preflight already resolved the index alongside the markers.
+pub(super) fn wait_for_lock(index: &Path) -> Result<(), GitActionError> {
     let lock = index.with_file_name("index.lock");
     for delay in [25, 50, 100, 200, 400, 800, 0] {
         match lock.symlink_metadata() {
