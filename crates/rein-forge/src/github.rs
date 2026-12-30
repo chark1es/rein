@@ -71,6 +71,14 @@ const RULES_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 
 struct Snapshot {
     pr: Arc<tokio::sync::OnceCell<Result<Value>>>,
     reviews: Arc<ReviewRead>,
+    // Only used within a single explicit PR read, after paging checks.
+    verified: tokio::sync::OnceCell<Value>,
+}
+
+struct CheckTarget {
+    sha: String,
+    // The target query also confirmed every field checked by REST.
+    confirmed: bool,
 }
 
 #[derive(Default)]
@@ -252,6 +260,7 @@ impl GitHubClient {
             // Only an explicit multi-section read may use finished parts.
             Some(snapshot) if generation != 0 => return snapshot,
             Some(previous) => Arc::new(Snapshot {
+                verified: Default::default(),
                 pr: pending(&previous.pr),
                 reviews: if previous.reviews.complete.initialized() {
                     Arc::default()
@@ -1062,20 +1071,29 @@ query($owner: String!, $repo: String!, $number: Int!) {
     /// GitHub prefers the checks of its test merge when that commit has a
     /// rollup. Never combine contexts from different trees. REST also uses
     /// merge_commit_sha for the final merge, which is not a test merge.
-    async fn check_target(&self, repo: &ForgeRepoRef, number: u32, pr: &Value) -> Result<String> {
+    async fn check_target(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        pr: &Value,
+    ) -> Result<CheckTarget> {
         let head = pr["head"]["sha"]
             .as_str()
             .ok_or_else(|| ForgeError::Parse("the PR has no head SHA".into()))?;
+        let fallback = || CheckTarget {
+            sha: head.to_owned(),
+            confirmed: false,
+        };
         let Some(merge) = pr["merge_commit_sha"]
             .as_str()
             .filter(|_| matches!(pr_state(pr), ForgePrState::Open | ForgePrState::Draft))
         else {
-            return Ok(head.to_owned());
+            return Ok(fallback());
         };
         let query = r#"query($owner: String!, $repo: String!, $number: Int!) {
           repository(owner: $owner, name: $repo) {
             pullRequest(number: $number) {
-              headRefOid baseRefOid
+              headRefOid baseRefOid baseRefName state isDraft
               potentialMergeCommit {
                 oid parents(first: 2) { nodes { oid } }
                 statusCheckRollup { state }
@@ -1088,8 +1106,12 @@ query($owner: String!, $repo: String!, $number: Int!) {
         }});
         let result = match self.http.post_json(&self.graphql, &body).await {
             Ok(value) => value,
-            Err(error @ ForgeError::RateLimited { .. }) => return Err(error),
-            Err(_) => return Ok(head.to_owned()),
+            Err(
+                error @ (ForgeError::RateLimited { .. }
+                | ForgeError::Unauthorized { .. }
+                | ForgeError::Conflict(_)),
+            ) => return Err(error),
+            Err(_) => return Ok(fallback()),
         };
         if let Some(error) = graphql_rate_limit(&result) {
             return Err(error);
@@ -1101,10 +1123,22 @@ query($owner: String!, $repo: String!, $number: Int!) {
             ));
         }
         let commit = &pull["potentialMergeCommit"];
-        if !commit["statusCheckRollup"]["state"].is_string()
-            || result["errors"].as_array().is_some_and(|e| !e.is_empty())
-        {
-            return Ok(head.to_owned());
+        if result["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+            return Ok(fallback());
+        }
+        let confirmed = pull["headRefOid"] == head
+            && pull["baseRefOid"].is_string()
+            && pull["baseRefOid"] == pr["base"]["sha"]
+            && pull["baseRefName"].is_string()
+            && pull["baseRefName"] == pr["base"]["ref"]
+            && pull["state"] == "OPEN"
+            && pull["isDraft"].as_bool() == Some(pr_state(pr) == ForgePrState::Draft)
+            && commit["oid"] == merge;
+        if !commit["statusCheckRollup"]["state"].is_string() {
+            return Ok(CheckTarget {
+                confirmed,
+                ..fallback()
+            });
         }
         // The other parent can be a newer base tip or the test merge
         // below this PR in a stack. Only the PR head has to be a parent.
@@ -1114,9 +1148,9 @@ query($owner: String!, $repo: String!, $number: Int!) {
                 .is_some_and(|parents| parents.iter().any(|parent| parent["oid"] == head))
             && let Ok(sha) = full_sha(merge)
         {
-            return Ok(sha);
+            return Ok(CheckTarget { sha, confirmed });
         }
-        Ok(head.to_owned())
+        Ok(fallback())
     }
 
     async fn verify_check_target(
@@ -1145,6 +1179,73 @@ query($owner: String!, $repo: String!, $number: Int!) {
             ));
         }
         Ok(current)
+    }
+
+    async fn checks_for_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        pr: &Value,
+        snapshot: &Snapshot,
+    ) -> Result<(ForgeChecks, String)> {
+        let sha = pr["head"]["sha"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| ForgeError::Parse("the PR has no head SHA".into()))?;
+        let base = self.repo_url(repo);
+
+        // Both sources must be read in full. A rate-limited or failed
+        // check-runs read next to a green commit status would otherwise look
+        // like a complete, passing list while CI is still running.
+        let target = self.check_target(repo, number, pr).await?.sha;
+        let commit = format!("{base}/commits/{target}");
+        let (mut runs, statuses, required) = tokio::try_join!(
+            self.check_pages(&commit, CheckSource::Runs),
+            self.check_pages(&commit, CheckSource::Statuses),
+            async {
+                match pr["base"]["ref"].as_str() {
+                    Some(branch) => self.required_contexts(repo, branch).await,
+                    None => Ok(None),
+                }
+            }
+        )?;
+        self.drop_superseded_cancelled(
+            &base,
+            &target,
+            &mut runs,
+            required.as_deref().unwrap_or_default(),
+        )
+        .await?;
+        // Check runs and commit statuses are independent even if their
+        // names coincide. Either can be a failing branch gate.
+        let mut checks: Vec<_> = runs
+            .iter()
+            .map(map_check_run)
+            .chain(statuses.iter().map(map_status_context))
+            .collect();
+        if let Some(required) = required {
+            mark_required(&mut checks, &required, RequiredSyntax::Exact);
+        }
+        let mut verified = None;
+        if matches!(pr_state(pr), ForgePrState::Open | ForgePrState::Draft) {
+            // A merge or its first rollup can appear without a push. The
+            // second GraphQL observation also verifies the PR when complete.
+            let after = self.check_target(repo, number, pr).await?;
+            if after.sha != target {
+                return Err(ForgeError::Conflict(
+                    "the commit running CI changed while paging checks".into(),
+                ));
+            }
+            if !after.confirmed {
+                verified = Some(self.verify_check_target(repo, number, pr).await?);
+            }
+        }
+        if READ.try_with(|_| ()).is_ok() {
+            let _ = snapshot
+                .verified
+                .set(verified.unwrap_or_else(|| pr.clone()));
+        }
+        Ok((finish_checks(repo, number, sha, checks), target))
     }
 
     /// The check suites of commit `sha` with a failed run, each once. Reads
@@ -1190,11 +1291,11 @@ query($owner: String!, $repo: String!, $number: Int!) {
         if let Some(head) = expected {
             check_head(head, &text(&pr["head"], "sha"), "re-run")?;
         }
-        let target = self.check_target(repo, number, &pr).await?;
+        let target = self.check_target(repo, number, &pr).await?.sha;
         let suites = self.failed_suites(repo, &target).await?;
         for id in &suites {
             let fresh = self.verify_check_target(repo, number, &pr).await?;
-            if self.check_target(repo, number, &fresh).await? != target {
+            if self.check_target(repo, number, &fresh).await?.sha != target {
                 return Err(ForgeError::Conflict("the commit running CI changed".into()));
             }
             self.http
@@ -1456,61 +1557,26 @@ impl Forge for GitHubClient {
             .await
             .as_ref()
             .map_err(Clone::clone)?;
-        let sha = pr["head"]["sha"]
-            .as_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| ForgeError::Parse("the PR has no head SHA".into()))?;
-        let base = self.repo_url(repo);
-
-        // Both sources must be read in full. A rate-limited or failed
-        // check-runs read next to a green commit status would otherwise look
-        // like a complete, passing list while CI is still running.
-        let target = self.check_target(repo, number, pr).await?;
-        let commit = format!("{base}/commits/{target}");
-        let (mut runs, statuses, required) = tokio::try_join!(
-            self.check_pages(&commit, CheckSource::Runs),
-            self.check_pages(&commit, CheckSource::Statuses),
-            async {
-                match pr["base"]["ref"].as_str() {
-                    Some(branch) => self.required_contexts(repo, branch).await,
-                    None => Ok(None),
-                }
+        match self.checks_for_pr(repo, number, pr, &snapshot).await {
+            Err(ForgeError::Conflict(_)) => {
+                // Retry once with a new pairing, outside the initial snapshot.
+                let fresh = self
+                    .http
+                    .get_json_fresh(&format!("{}/pulls/{number}", self.repo_url(repo)))
+                    .await?;
+                self.checks_for_pr(repo, number, &fresh, &snapshot).await
             }
-        )?;
-        self.drop_superseded_cancelled(
-            &base,
-            &target,
-            &mut runs,
-            required.as_deref().unwrap_or_default(),
-        )
-        .await?;
-        // Check runs and commit statuses are independent even if their
-        // names coincide. Either can be a failing branch gate.
-        let mut checks: Vec<_> = runs
-            .iter()
-            .map(map_check_run)
-            .chain(statuses.iter().map(map_status_context))
-            .collect();
-        if let Some(required) = required {
-            mark_required(&mut checks, &required, RequiredSyntax::Exact);
+            result => result,
         }
-        if pr["merge_commit_sha"].is_string()
-            && matches!(pr_state(pr), ForgePrState::Open | ForgePrState::Draft)
-        {
-            let fresh = self.verify_check_target(repo, number, pr).await?;
-            // The first rollup can arrive without either SHA changing.
-            if self.check_target(repo, number, &fresh).await? != target {
-                return Err(ForgeError::Conflict(
-                    "the commit running CI changed while paging checks".into(),
-                ));
-            }
-        }
-        Ok((finish_checks(repo, number, sha, checks), target))
     }
 
     async fn watch_signals(&self, repo: &ForgeRepoRef, number: u32) -> Result<PrWatchSignals> {
         validate_repo(repo)?;
-        let pr = self.fetch_pr(repo, number).await?;
+        let snapshot = self.snapshot(repo, number);
+        let pr = match snapshot.verified.get() {
+            Some(pr) => pr.clone(),
+            None => self.fetch_pr(repo, number).await?,
+        };
         if !matches!(pr_state(&pr), ForgePrState::Open | ForgePrState::Draft) {
             return Ok(PrWatchSignals {
                 head_sha: optional_text(&pr["head"], "sha"),

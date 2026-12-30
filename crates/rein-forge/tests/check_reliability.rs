@@ -154,7 +154,8 @@ async fn one_pr_read_shares_the_first_snapshot_and_rechecks_the_head() {
             .filter(|request| request.url.path().ends_with(suffix))
             .count()
     };
-    assert_eq!(count("pulls/42"), 1);
+    // One initial detail shared by all sections and one verification after paging.
+    assert_eq!(count("pulls/42"), 2);
     assert_eq!(count("pulls/42/reviews"), 1);
     assert_eq!(count("pulls/42/comments"), 0);
     client.get_pr(&repo, 42).await.unwrap();
@@ -166,7 +167,7 @@ async fn one_pr_read_shares_the_first_snapshot_and_rechecks_the_head() {
             .iter()
             .filter(|request| request.url.path().ends_with("pulls/42"))
             .count(),
-        2
+        3
     );
 }
 

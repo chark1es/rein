@@ -2264,7 +2264,7 @@ impl PrLinkService {
         for _ in 0..MAX_HEAD_READS {
             let result = crate::server::checked_task(
                 permission.clone(),
-                self.read_one_head(account_id, repo, number),
+                rein_forge::pr_snapshot(self.read_one_head(account_id, repo, number)),
             )
             .await;
             if let Some(pin) = &permission {

@@ -23736,8 +23736,10 @@ while a message waits behind the person's work.
 Use GitHub's test merge when it has a rollup, its ID matches the PR's
 merge commit and the PR head is a parent. The other parent can differ
 from the recorded base. Otherwise use the head, which remains the PR
-identity. Resolve the target again after
-paging checks, since the first rollup can appear without a push. Recheck
+identity. Recheck every open PR after paging checks, since the merge
+or its first rollup can appear without a push. Retry a changed pairing
+once. The watch shares the initial detail and reviews within that read.
+A complete rollup query also verifies the PR, saving a REST read. Recheck
 the pairing before each suite request. A watch also uses its existing
 Actions read to count unfinished runs without jobs. Drop those temporary
 rows when the runs disappear. Only the advisory pass needs that evidence. A missing
