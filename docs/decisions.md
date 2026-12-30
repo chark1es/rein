@@ -23436,7 +23436,8 @@ turn, because every place rein keeps is a row, and a turn is one row.
   Older Codex questions stored no privacy mark and had no structured question list. On
   replay and export the daemon withholds these answers, including plain answers from
   other agents with the same shape. The app also hides them on cache load. A choice
-  from the original card stays visible. New ordinary answers carry `public_answer`. The owner can
+  from the original card stays visible. New ordinary answers carry `public_answer`, but for those given to an
+  agent on another computer, whose rein may be older. The owner can
   [remove old answers from the journal](private-answers.md).
 - **What Find opens is not the person's choice.** It is not remembered, and closing a row closes it under the
   match until the next step.

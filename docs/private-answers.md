@@ -18,15 +18,17 @@ WHERE json_valid(event_json)
 ```
 
 Replace `NULL` in `seq IN (NULL)` with the chosen sequence numbers separated by commas.
-Leaving it unchanged removes nothing. The update clears only those answers and keeps the events.
+Leaving it unchanged removes nothing. The update clears only those answers and keeps the events, marked as answered.
 
 ```sql
 PRAGMA secure_delete = ON;
 BEGIN IMMEDIATE;
-UPDATE daemon_wire_events SET event_json = json_set(event_json, '$.option_id', NULL)
+UPDATE daemon_wire_events
+SET event_json = json_set(event_json, '$.option_id', NULL, '$.public_answer', json('false'))
 WHERE seq IN (NULL)
   AND json_extract(event_json, '$.type') = 'approval_resolved'
-  AND json_extract(event_json, '$.public_answer') IS NULL;
+  AND json_extract(event_json, '$.public_answer') IS NULL
+  AND json_extract(event_json, '$.option_id') IS NOT NULL;
 COMMIT;
 PRAGMA wal_checkpoint(TRUNCATE);
 ```
