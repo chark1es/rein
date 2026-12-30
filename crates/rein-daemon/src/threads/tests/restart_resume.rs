@@ -853,6 +853,15 @@ async fn a_message_sent_just_before_a_restart_still_reaches_the_agent() {
 /// no agent was given it, so a planned stop puts it back in the queue.
 #[tokio::test]
 async fn a_queued_message_no_agent_was_given_waits_again_after_a_stop() {
+    check_promoted_before_delivery(false).await;
+}
+
+#[tokio::test]
+async fn only_the_queue_owns_a_promoted_message_after_a_crash_before_delivery() {
+    check_promoted_before_delivery(true).await;
+}
+
+async fn check_promoted_before_delivery(crash: bool) {
     let workspace = tempfile::tempdir().expect("tempdir");
     let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
     let host = HostId::new("host_test");
@@ -898,7 +907,24 @@ async fn a_queued_message_no_agent_was_given_waits_again_after_a_stop() {
     })
     .await
     .expect("the queued message's turn started");
-    first.shutdown().await;
+    if crash {
+        let second = open_test_manager_with_journal(
+            FakeHarness::new().with_kind(HarnessKind::ClaudeCode),
+            host,
+            journal.clone(),
+        )
+        .await;
+        assert!(
+            second
+                .restart_continuation(&created.thread_id)
+                .await
+                .is_none()
+        );
+        assert_eq!(second.continue_restarted_threads().await, 0);
+        second.shutdown().await;
+    } else {
+        first.shutdown().await;
+    }
     let meta = persisted_meta(&journal, &created.thread_id).await;
     let waiting: Vec<_> = meta
         .queued

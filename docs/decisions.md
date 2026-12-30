@@ -23568,13 +23568,20 @@ A task keeps its last started thread even after the last hundred runs are skips.
 | Admitted | Launch id and intent, including the webhook prompt when applicable, and any Once reservation in one transaction | Give back a matching unaccepted clock slot and derive the same key again. Resume a current manual request or webhook with its saved key. |
 | Edited, paused or deleted before acceptance | The edit cancels the outstanding admission or deletion removes it | The old append cannot claim the launch. Only the current task can run. |
 | Prompt append in progress | Until commit, only admission survives | SQLite rolls back the whole append and recovery follows admission. |
-| Prompt accepted, including while queued | The append and the thread, turn and optional queue id are committed together | Finish history and binding from the receipt. The normal thread delivery rules govern the message, including uncertain delivery. |
+| Prompt accepted, including while queued | The append, thread, turn, optional queue id, first binding and successor clock slot commit together | An older daemon sees the new due time. Finish history from the receipt. The normal thread delivery rules govern the message, including uncertain delivery. |
 | Recording history | The receipt stays until history, previous thread, compatible binding and next clock commit together | Retry only bookkeeping. Preserve newer settings. Compute the next time after at least the original slot, even if the clock went back. |
 | Finished | The receipt is retired in that transaction | The next clock slot or another explicit request can run. |
 
 Unreadable receipts and missing thread records hold dispatch. An older spent
 marker with no launch record stays spent. The guarantee ends at acceptance by
-rein. A provider can lose the connection after taking a message.
+rein. A provider can lose the connection after taking a message. If an older
+daemon already recorded a later start, its history takes precedence over an
+unfinished receipt. A skip or a failure never binds a thread to a task.
+
+A recovered queue row owns its prompt. Continue cannot also replay its
+pending transcript item. Every continuation takes its permission ceiling
+and grant from the matching turn, falling back to Approval required for a
+legacy turn without a matching record.
 
 An interrupted question uses the same principle. The interruption names the
 original journaled question while withdrawing the old request. Only the main
@@ -23582,8 +23589,9 @@ agent's own question qualifies. With `hello.restart_questions`, an app sends
 `answer_interrupted_question` with the thread, turn and approval ids and an
 ordered list of pairs of picked keys and typed text. An empty list dismisses.
 The ordinary message append consumes the mark under the thread lock. Racing
-answers cannot both succeed. An ordinary Codex steer waits for the matching
-user item to confirm delivery.
+answers cannot both succeed. The app waits for the question card before
+offering Continue. A Codex steer, including one held during a capacity
+retry, waits for the matching user item to confirm delivery.
 
 For `hello.schedule_revision`, send the exact `updated_at` the editor merged
 against in `update_schedule.expected_updated_at`. For
