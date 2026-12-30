@@ -5,11 +5,13 @@ import type { DraftRevision } from "@/lib/drafts";
 import {
   type Claimed,
   createKeptWork,
+  type Elsewhere,
   onWorkForgotten,
   type WorkOwner,
 } from "@/lib/store/cache/keptWork";
 import { mayHoldSecret } from "@/lib/store/cache/secretWork";
 import type { MachineKey } from "@/lib/store/machines";
+import { textPrint } from "@/lib/textPrint";
 import { leaveGuard } from "./leaveGuard";
 import { DIFF_SOURCES, type DiffSource, sourceDescription } from "./sources";
 
@@ -33,6 +35,8 @@ export type QuotedLine = {
 
 export type ReviewComment = {
   id: string;
+  /** The id it was first shown by, when it goes on under another one ({@link goneElsewhere}). */
+  shownAs?: string;
   /**
    * The computer the thread is on, as {@link useKeptReviewComments} names it:
    * a thread's id is only unique on its own computer. Null where there is one.
@@ -109,6 +113,10 @@ const drafts = new Map<string, ReviewDraft>();
 const NO_EDITS: Readonly<Record<string, string>> = {};
 let edits = NO_EDITS;
 const listeners = new Set<() => void>();
+/** Comments and edits whose words were changed in this window, by id. */
+const writtenHere = new Set<string>();
+/** Comments that go on under another id, by the one they had. */
+const became = new Map<string, string>();
 /** Comments keep the order they were written in, also two in one millisecond. */
 let lastCreatedAt = 0;
 
@@ -177,9 +185,13 @@ const kept = createKeptWork<KeptReview>("ide-review", {
   maxChars: MAX_KEPT_REVIEW_CHARS,
   sizeOf: (value) => JSON.stringify(value).length,
   onElsewhere: changedElsewhere,
-  onDiscard: (hostKey, parts) => void changedElsewhere(hostKey, parts, null, true),
+  onDiscard: (hostKey, parts) => void changedElsewhere(hostKey, parts, null, { isDiscarded: true }),
   // Without its comment an edit could not come back.
-  renews: ([threadId = "", part, id = ""]) => (part === "edit" ? [threadId, "comment", id] : null),
+  partOf: ([threadId = "", part, id = ""]) => (part === "edit" ? [threadId, "comment", id] : null),
+  onReleased(hostKey, [threadId = ""]) {
+    const owner = owners.get(threadKey(hostKey, threadId));
+    if (owner) void readBack(owner, threadId as ThreadId);
+  },
   split(value, [, , at = ""]) {
     if (value.kind === "comment") {
       const { text, path } = value.comment;
@@ -308,7 +320,7 @@ function keepEdit(id: string): void {
     comment !== undefined &&
     !comment.secret &&
     !mayHoldSecret([comment.path], [text, says(comment.text, comment)]);
-  // An edit renews its comment (`renews`). One that ran out while the edit was open
+  // An edit renews its comment (`partOf`). One that ran out while the edit was open
   // is not there to be renewed, and is stored again.
   if (mayKeep && !isKept({ thread, parts: ["comment", id] })) keepComment(comment);
   keep(thread, ["edit", id], mayKeep ? { kind: "edit", text, path: comment.path } : null);
@@ -350,11 +362,20 @@ function moveThread(from: string, to: string): void {
  */
 export async function restoreReviewComments(owner: WorkOwner, threadId: ThreadId): Promise<void> {
   const thread = threadKey(owner.hostKey, threadId);
-  const reading = owners.get(thread) === owner ? null : kept.list(owner, [threadId]);
+  const reading = owners.get(thread) === owner ? null : readBack(owner, threadId);
   owners.set(thread, owner);
   for (const entry of work()) if (entry.thread === thread && !isKept(entry)) entry.again();
-  if (!reading) return;
-  const entries = await reading;
+  await reading;
+}
+
+/**
+ * Brings back what is stored of a thread and not in this page: when its view opens,
+ * and when another window's claim on a comment ran out. A comment that is being sent
+ * is not among it, nor is its edit.
+ */
+async function readBack(owner: WorkOwner, threadId: ThreadId): Promise<void> {
+  const thread = threadKey(owner.hostKey, threadId);
+  const entries = await kept.list(owner, [threadId]);
   if (owners.get(thread) !== owner) return;
   const here = new Set((byThread.get(thread) ?? []).map((comment) => comment.id));
   const back: ReviewComment[] = [];
@@ -375,12 +396,13 @@ export async function restoreReviewComments(owner: WorkOwner, threadId: ThreadId
       all.sort((a, b) => a.createdAt - b.createdAt),
     );
   }
+  // An edit opens with its comment. One that another window has open on a comment
+  // shown here is that window's.
+  const isBack = new Set(back.map(({ id }) => id));
   for (const { rest, value, take } of entries) {
     const [, id = ""] = rest;
-    if (value.kind !== "edit" || id in edits || leaving.has(id) || !take()) continue;
-    if (threadOf(id) === thread) edits = { ...edits, [id]: value.text };
-    // Its comment was sent or deleted.
-    else keep(thread, ["edit", id], null);
+    if (value.kind !== "edit" || !isBack.has(id) || id in edits || !take()) continue;
+    edits = { ...edits, [id]: value.text };
   }
   emit();
 }
@@ -437,11 +459,15 @@ function changedElsewhere(
   hostKey: string,
   parts: string[],
   value: KeptReview | null,
-  discarded = false,
+  { isDiscarded: discarded = false, over }: Elsewhere & { isDiscarded?: boolean },
 ): boolean {
   const [threadId = "", kind, id = ""] = parts;
   const thread = threadKey(hostKey, threadId);
   if (!owners.has(thread)) return false;
+  if (kind === "comment" && over !== undefined) {
+    if (!leaving.has(id)) goneElsewhere(id, over);
+    return false;
+  }
   if (discarded && kind === "edit") {
     const { [id]: _edit, ...rest } = edits;
     edits = rest;
@@ -481,6 +507,39 @@ function changedElsewhere(
   return true;
 }
 
+/**
+ * A comment came to its end in another window: it is in a draft, or was deleted, and
+ * said the words that `over` is a print of. It goes from here as well. Words of this
+ * window's own that are other ones were not part of that, and go on as a comment of
+ * their own, in the same place and with the box as it is.
+ */
+function goneElsewhere(id: string, over: string): void {
+  const thread = threadOf(id);
+  const comment = byThread.get(thread ?? "")?.find((other) => other.id === id);
+  if (thread === null || !comment) return;
+  const { [id]: edit, ...rest } = edits;
+  const words = (edit ?? comment.text).trim();
+  const isOwn = writtenHere.delete(id) && words !== "" && textPrint(words) !== over;
+  const own = { ...comment, id: newId(), shownAs: comment.shownAs ?? id, text: words };
+  edits = isOwn && edit !== undefined ? { ...rest, [own.id]: edit } : rest;
+  byThread.set(
+    thread,
+    (byThread.get(thread) ?? []).flatMap((other) =>
+      other.id === id ? (isOwn ? [own] : []) : [other],
+    ),
+  );
+  if (isOwn) {
+    writtenHere.add(own.id);
+    became.set(id, own.id);
+    keepComment(own);
+    if (edit !== undefined) keepEdit(own.id);
+  }
+  emit();
+}
+
+/** Two windows can write one in the same millisecond. */
+const newId = () => `review-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
 export function listReviewComments(
   threadId: ThreadId | null,
   computer: string | null = null,
@@ -501,8 +560,7 @@ export function addReviewComment(input: ReviewCommentInput): ReviewComment {
   const comment: ReviewComment = {
     ...input,
     text: input.text.trim(),
-    // Two windows can write one in the same millisecond.
-    id: `review-${lastCreatedAt.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    id: newId(),
     createdAt: lastCreatedAt,
   };
   const thread = threadKey(comment.computer, comment.threadId);
@@ -521,6 +579,7 @@ export function updateReviewComment(id: string, text: string): void {
     if (!current) return;
     const changed = { ...current, text: text.trim() };
     next[index] = changed;
+    writtenHere.add(id);
     byThread.set(threadId, next);
     keepComment(changed);
     emit();
@@ -604,6 +663,7 @@ export function useReviewEdit(id: string): string | undefined {
 export function editReviewComment(id: string, text: string | null): void {
   const { [id]: _before, ...rest } = edits;
   edits = text === null ? rest : { ...rest, [id]: text };
+  if (text !== null) writtenHere.add(id);
   keepEdit(id);
   emit();
 }
@@ -616,11 +676,14 @@ export function editReviewComment(id: string, text: string | null): void {
  */
 export function deleteReviewComment(id: string, once?: Promise<unknown>): void {
   const thread = threadOf(id);
-  if (thread === null) return;
+  const comment = byThread.get(thread ?? "")?.find((other) => other.id === id);
+  if (thread === null || !comment) return;
+  const words = (edits[id]?.trim() || comment.text).trim();
   const forget = () => {
     leaving.delete(id);
     keep(thread, ["edit", id], null);
-    keep(thread, ["comment", id], null);
+    const owner = owners.get(thread);
+    if (owner) kept.end(owner, [comment.threadId, "comment", id], words);
     askBeforeLeaving(holdsWork());
   };
   if (once) {
@@ -632,24 +695,35 @@ export function deleteReviewComment(id: string, once?: Promise<unknown>): void {
   } else forget();
   const { [id]: _edit, ...rest } = edits;
   edits = rest;
+  writtenHere.delete(id);
   byThread.set(
     thread,
-    (byThread.get(thread) ?? []).filter((comment) => comment.id !== id),
+    (byThread.get(thread) ?? []).filter((other) => other.id !== id),
   );
   emit();
 }
 
-/** The comments with these ids as they are now. */
-function commentsNow(ids: ReadonlySet<string>): ReviewComment[] {
+/** The ones of these comments that are still there, as they are now. */
+export function commentsNow(asked: readonly Pick<ReviewComment, "id">[]): ReviewComment[] {
+  const ids = new Set(asked.map(({ id }) => became.get(id) ?? id));
   return [...byThread.values()].flat().filter((comment) => ids.has(comment.id));
 }
 
 /**
- * What came of asking for comments: those this window may send, and those it could
- * not claim though another window can have them. These stay in the pane, to be asked
- * for again: sent all the same, they could go out twice.
+ * What came of asking for comments.
+ *
+ * - `mine`: this window may send them.
+ * - `unsure`: it could not claim them, though another window can have them. They stay
+ *   in the pane, to be asked for again, or added at the person's word.
+ * - How many are in another window's draft, deleted there or on their way there
+ *   (`elsewhere`), and how many it changed (`changed`): those show their new words.
  */
-export type ClaimedComments = { mine: ReviewComment[]; unsure: ReviewComment[] };
+export type ClaimedComments = {
+  mine: ReviewComment[];
+  unsure: ReviewComment[];
+  elsewhere: number;
+  changed: number;
+};
 
 /**
  * The ones of a thread's comments this window may send: another window on the
@@ -663,27 +737,37 @@ export function claimReviewComments(
   const [first] = asked;
   const thread = first ? threadKey(first.computer, first.threadId) : "";
   const owner = owners.get(thread);
-  if (!first || !owner) return { mine: asked, unsure: [] };
+  if (!first || !owner) return { mine: asked, unsure: [], elsewhere: 0, changed: 0 };
   for (const { id } of asked) claiming.add(id);
   return kept
     .claim(
       owner,
       asked.map(({ id }) => [first.threadId, "comment", id]),
     )
-    .then((answers) => {
+    .then(async (answers) => {
       for (const { id } of asked) claiming.delete(id);
-      const lost = asked.filter(({ id }, place) => answers[place] === "gone" && !(id in edits));
-      if (lost.length > 0) {
-        const gone = new Set(lost.map(({ id }) => id));
-        const left = (byThread.get(thread) ?? []).filter(({ id }) => !gone.has(id));
+      const answered = (answer: Claimed) => asked.filter((_, place) => answers[place] === answer);
+      const taken = new Set(answered("taken").flatMap(({ id }) => (id in edits ? [] : [id])));
+      if (taken.size > 0) {
+        const left = (byThread.get(thread) ?? []).filter(({ id }) => !taken.has(id));
         byThread.set(thread, left);
         emit();
       }
-      const answered = (answer: Claimed) =>
-        commentsNow(
-          new Set(asked.filter((_, place) => answers[place] === answer).map(({ id }) => id)),
-        );
-      return { mine: answered("mine"), unsure: answered("unsure") };
+      const mine = commentsNow(answered("mine"));
+      const unsure = commentsNow(answered("unsure"));
+      const changed = answered("changed").length;
+      // Words of this window's own go on under an id of their own, and were pressed for
+      // as well. Those are claimed like any other: they are stored by now.
+      const own = commentsNow(answered("gone"));
+      const elsewhere = answered("taken").length + answered("gone").length - own.length;
+      if (own.length === 0) return { mine, unsure, elsewhere, changed };
+      const more = await claimReviewComments(own);
+      return {
+        mine: [...mine, ...more.mine],
+        unsure: [...unsure, ...more.unsure],
+        elsewhere: elsewhere + more.elsewhere,
+        changed: changed + more.changed,
+      };
     });
 }
 
@@ -693,6 +777,8 @@ export function resetReviewComments(): void {
   owners.clear();
   leaving.clear();
   claiming.clear();
+  writtenHere.clear();
+  became.clear();
   byThread.clear();
   drafts.clear();
   edits = NO_EDITS;
