@@ -3427,6 +3427,7 @@ class MockDaemon {
           app_appearance: true,
           devices: this.deviceHub.enabled,
           thread_groups: this.lifecycleSettings.thread_groups === true,
+          ungroup_members: true,
           thread_moves: this.lifecycleSettings.thread_moves === true,
           // The mock machine was started by hand; it still updates from
           // here and restarts in place (ADR-161).
@@ -4053,6 +4054,7 @@ class MockDaemon {
               group: { ...current, name: body.group.name, named_at: body.group.named_at },
             };
           } else {
+            if (body.thread_ids && !body.thread_ids.includes(id)) continue;
             // A late ungroup leaves threads that joined after its cutoff.
             if (
               body.joined_before &&

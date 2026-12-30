@@ -303,7 +303,7 @@ function Waiting({ count }: { count: number }) {
   );
 }
 
-const REASONS = ["lifecycle", "queue", "claims", "metadata"] as const;
+const REASONS = ["lifecycle", "queue", "claims", "metadata", "supervisor"] as const;
 type Reason = (typeof REASONS)[number];
 const isKnown = (reason: string): reason is Reason => REASONS.includes(reason as Reason);
 

@@ -9,7 +9,7 @@ import { clientSource, errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { SHARE_FILE_MAX, shareFile, shareRoute } from "@/lib/platform/share";
-import { clientFor, retryThreadList, sliceFor } from "@/lib/store/appStore";
+import { clientFor, forgetLoadError, retryThreadList, sliceFor } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 import { noteRepaired } from "./repaired";
 
@@ -182,6 +182,7 @@ export async function tryAgain(machine: MachineKey | null, id: ThreadId): Promis
     if (now !== "readable") return { to: "unknown", why: whyNot(error) };
   }
   noteRepaired(boot, id);
+  forgetLoadError(machine, id);
   await retryThreadList(machine);
   return { to: "readable" };
 }

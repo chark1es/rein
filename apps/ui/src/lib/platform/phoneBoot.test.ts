@@ -122,6 +122,16 @@ function expectNoPairingUi(): void {
   expect(document.querySelectorAll("input, form, button")).toHaveLength(0);
 }
 
+it("lets go of highlighted code and rendered Markdown when the phone is short of memory", async () => {
+  await bootPhone();
+  // The caches of the app that just started, not of an earlier one.
+  const { blockCacheSize, keptBlock } = await import("@/lib/blockCache");
+  keptBlock("p", "A paragraph", () => ({}) as never);
+  expect(blockCacheSize().entries).toBe(1);
+  window.dispatchEvent(new Event("rein-memory-pressure"));
+  expect(blockCacheSize()).toEqual({ entries: 0, chars: 0 });
+});
+
 describe("a phone with a rein-connect machine", () => {
   it("opens on home and reconnects to it, with no pairing screen", async () => {
     window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);

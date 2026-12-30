@@ -93,7 +93,9 @@
     "approvalsAway_other": "ツールの承認待ちが {{count, number}} 件",
     "approvalsFailed": "共有ツールの承認を読み込めませんでした。",
     "answerFailed": "その承認に応答できませんでした。",
-    "callBlocked": "呼び出しはブロックされたままです。"
+    "callBlocked": "呼び出しはブロックされたままです。",
+    "answerUnclear": "回答が届かなかった可能性があります。",
+    "answerUnclearHint": "リクエストがまだ表示されている場合は、もう一度回答してください。"
   },
   "skills": {
     "folderKept": "{{name}} は「移動したスキル」にあります",

@@ -97,7 +97,9 @@
     "approvalsAway_other": "{{count, number}} aprobaciones de herramientas pendientes",
     "approvalsFailed": "No se pudieron leer las aprobaciones de herramientas compartidas.",
     "answerFailed": "No se pudo responder a esa aprobación.",
-    "callBlocked": "La llamada sigue bloqueada."
+    "callBlocked": "La llamada sigue bloqueada.",
+    "answerUnclear": "Puede que tu respuesta no haya llegado.",
+    "answerUnclearHint": "Si la solicitud sigue aquí, respóndela de nuevo."
   },
   "skills": {
     "folderKept": "{{name}} está en Apartadas",

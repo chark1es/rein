@@ -593,6 +593,8 @@ export type AppState = {
    * ADR-145): `null` for an older daemon, whose threads have no groups.
    */
   threadGroups: boolean | null;
+  /** Whether it takes an ungroup for named threads only (`hello.ungroup_members`). */
+  ungroupMembers: boolean;
   threadMoves: boolean | null;
   /**
    * How many saved threads the daemon could not read and set apart (ADR-302):
@@ -668,6 +670,7 @@ export const SLICE_KEYS = [
   "threadLifecycle",
   "continueAfterRestart",
   "threadGroups",
+  "ungroupMembers",
   "threadMoves",
   "damagedThreads",
   "daemonBootId",
@@ -745,6 +748,7 @@ function createInitialState(): AppState {
     threadLifecycle: 1,
     continueAfterRestart: null,
     threadGroups: null,
+    ungroupMembers: false,
     threadMoves: null,
     damagedThreads: null,
     daemonBootId: null,
@@ -3616,6 +3620,7 @@ function readyFields(
     threadLifecycle: info.threadLifecycle,
     continueAfterRestart: info.continueAfterRestart ?? null,
     threadGroups: info.threadGroups ?? null,
+    ungroupMembers: info.ungroupMembers ?? false,
     threadMoves: info.threadMoves ?? null,
     damagedThreads: info.damagedThreads ?? null,
     daemonBootId: info.daemonBootId,
@@ -6196,6 +6201,23 @@ export function retryThread(threadId: ThreadId): void {
   if (!log?.loaded) void loadThread(threadId, 0, { fresh: true });
   else if (log.cached || log.saved || log.truncated) void catchUpLog(threadId, log);
   else void loadThread(threadId, log.nextSeq);
+}
+
+/**
+ * A conversation can be read again: what an earlier read of it failed with says
+ * nothing any more, and would keep it from being loaded when it is opened.
+ */
+export function forgetLoadError(key: MachineKey | null, threadId: ThreadId): void {
+  const state = getState();
+  const { route } = state.ui;
+  const inFront = key === null || key === state.focus;
+  if (inFront && state.threadErrors[threadId] && openedThreadOf(route) === threadId) {
+    retryThread(threadId);
+    return;
+  }
+  patchMachine(key, (slice) =>
+    slice.threadErrors[threadId] ? { threadErrors: omitKey(slice.threadErrors, threadId) } : null,
+  );
 }
 
 // ---------------------------------------------------------------------------

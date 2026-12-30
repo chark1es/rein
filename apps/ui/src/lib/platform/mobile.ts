@@ -28,6 +28,7 @@ import { isDemoMode } from "@/features/demo/demoMode";
 import { offerPromptLink } from "@/features/promptLinks/offers";
 import { isPromptLink } from "@/features/promptLinks/promptLink";
 import { clearActiveRemote, readActiveRemote } from "@/features/remote/active";
+import { clearBlockCache } from "@/lib/blockCache";
 import {
   type DirectPairing,
   decodeDirectPairing,
@@ -678,6 +679,7 @@ export async function preparePlatform(): Promise<void> {
     release: () => {
       releaseKeptLogs();
       clearHighlightCache();
+      clearBlockCache();
     },
     trim: trimKeptLogs,
   });
