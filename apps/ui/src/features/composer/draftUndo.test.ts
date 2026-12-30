@@ -81,4 +81,35 @@ describe("the edits of a draft", () => {
     edit("b", `${long}22`, `${long}4444`);
     expect(undoAll("b", `${long}4444`)).toHaveLength(0);
   });
+
+  it("stay bounded while the browser undoes further than they go", () => {
+    /** How many steps there are around `text`, both ways. */
+    const kept = (text: string) => {
+      let shown = text;
+      const walk = (direction: "undo" | "redo") => {
+        let count = 0;
+        for (let step = stepEdit("a", shown, direction); step; count += 1) {
+          shown = step.text;
+          step = stepEdit("a", shown, direction);
+        }
+        return count;
+      };
+      walk("undo");
+      return walk("redo") + 1;
+    };
+    edit("a", "start", "end");
+    let shown = "end";
+    for (let index = 0; index < MAX_STEPS * 2; index += 1) {
+      followNative("a", shown, at(`before ${index}`), "undo");
+      shown = `before ${index}`;
+    }
+    expect(kept(shown)).toBeLessThanOrEqual(MAX_STEPS);
+
+    const long = "y".repeat(MAX_CHARS / 2);
+    for (const text of [`${long}1`, `${long}2`, `${long}3`]) {
+      followNative("a", shown, at(text), "undo");
+      shown = text;
+    }
+    expect(kept(shown)).toBe(1);
+  });
 });

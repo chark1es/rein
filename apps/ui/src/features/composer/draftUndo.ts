@@ -32,15 +32,22 @@ const STEP_CHARS = 40;
 
 const histories = new Map<string, History>();
 
-function trim(history: History): void {
-  let chars = history.steps.reduce((sum, step) => sum + step.text.length, 0);
-  while (
-    history.steps.length > 1 &&
-    (history.steps.length > MAX_STEPS || chars > MAX_CHARS) &&
-    history.at > 0
-  ) {
-    chars -= history.steps.shift()?.text.length ?? 0;
-    history.at -= 1;
+/**
+ * Keeps a history within its limits, from the end farthest from what the box
+ * shows: the oldest step, or once they are used up the last one to redo.
+ */
+function trim(key: string, history: History): void {
+  const { steps } = history;
+  let chars = steps.reduce((sum, step) => sum + step.text.length, 0);
+  while (steps.length > MAX_STEPS || chars > MAX_CHARS) {
+    // A draft too large by itself has no history.
+    if (steps.length <= 1) {
+      histories.delete(key);
+      return;
+    }
+    const dropped = history.at > 0 ? steps.shift() : steps.pop();
+    if (history.at > 0) history.at -= 1;
+    chars -= dropped?.text.length ?? 0;
   }
 }
 
@@ -78,7 +85,7 @@ export function recordEdit(
     history.from = before.text.length;
   }
   history.typedAt = Math.abs(change) === 1 ? now : Number.NEGATIVE_INFINITY;
-  trim(history);
+  trim(key, history);
 }
 
 /**
@@ -102,7 +109,7 @@ export function followNative(
   }
   if (direction === "redo") history.at += 1;
   history.steps.splice(history.at, 0, after);
-  trim(history);
+  trim(key, history);
 }
 
 /** The step before or after `shown`, or null when there is none or `shown` is not this draft's. */
