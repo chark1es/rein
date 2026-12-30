@@ -24101,7 +24101,9 @@ for the current filter without the cursor. Never append an old page to a new sna
 Compare the resolved parents of proposed and reserved folders even before the first chat
 exists. A clone writes its id in local Git configuration. A checkout with this marker
 or an older unfinished record without an owner is incomplete even if HEAD resolves.
-Keep the older checkout intact and try another destination.
+Keep the older checkout intact and try another destination. Record Git's successful
+exit before clearing the marker. If that step fails, opening the folder or retrying
+the clone can clear only the recorded owner's marker, even after a restart.
 Check the directory identity before and after clearing the marker
 and again at registration. Keep the checkout even if registration fails. A failed clone
 may remove its own marked Git metadata only in the initial unborn layout with no

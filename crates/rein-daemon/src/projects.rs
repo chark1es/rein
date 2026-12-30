@@ -67,6 +67,9 @@ struct ProjectsFile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Unfinished {
     path: PathBuf,
+    /// Git exited successfully. Only removing the matching marker remains.
+    #[serde(default)]
+    checked_out: bool,
     /// Older records have no proof in the matching Git config. Leave them alone.
     #[serde(default)]
     owner: String,
@@ -395,6 +398,7 @@ impl ProjectService {
                 }
                 check_effect()?;
                 let record = Unfinished {
+                    checked_out: false,
                     owner: owner.clone(),
                     path: path.clone(),
                     fresh,
@@ -422,8 +426,7 @@ impl ProjectService {
                     }
                     return Err(error);
                 }
-                self.forget_unfinished(&path, &owner);
-                finish_checkout(&path, &opened, &owner).await?;
+                self.note_checkout(record);
                 cloned = Some(opened);
                 path
             }
@@ -445,12 +448,23 @@ impl ProjectService {
         if let Some(opened) = &expected {
             check_destination(&path, opened)?;
         }
-        let project = self.prepare_project(&path, name)?;
-        let cloned = expected.is_some();
+        let retry = self.unfinished_at(&path).filter(|r| r.checked_out);
+        let cloned = expected.is_some() || retry.is_some();
         let opened = match expected {
             Some(handle) => handle,
             None => same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?,
         };
+        if let Some(record) = &retry
+            && pending_marker(&path, record)
+        {
+            picker_path(&path)?;
+            self.refuse_chats_root(&path)?;
+            finish_checkout(&path, &opened, &record.owner).await?;
+        }
+        let project = self.prepare_project(&path, name)?;
+        if let Some(record) = retry {
+            self.forget_unfinished(&path, &record.owner);
+        }
         // Do the common case's lookups before taking the registry lock.
         // A wait for a competing edit can outlive the selected folder.
         let mut projects = match self.projects.try_lock() {
@@ -949,6 +963,13 @@ impl ProjectService {
         self.save_unfinished(&unfinished);
     }
 
+    // Keep proof of a successful checkout across a config lock, timeout or
+    // restart. An interrupted checkout can have a valid HEAD too.
+    fn note_checkout(&self, mut record: Unfinished) {
+        record.checked_out = true;
+        self.note_unfinished(record);
+    }
+
     fn forget_unfinished(&self, path: &Path, owner: &str) {
         let mut unfinished = lock(&self.unfinished);
         let before = unfinished.len();
@@ -983,6 +1004,7 @@ impl ProjectService {
         cancel: watch::Receiver<bool>,
     ) {
         let record = Unfinished {
+            checked_out: false,
             path: path.clone(),
             fresh,
             owner: clone_id.clone(),
@@ -1078,10 +1100,7 @@ impl ProjectService {
             }
             // Git finished. Even if registration fails, this checkout may
             // already contain the person's work and must never be removed.
-            self.forget_unfinished(&path, &clone_id);
-            finish_checkout(&path, &opened, &clone_id)
-                .await
-                .map_err(Some)?;
+            self.note_checkout(record);
             self.register(path.clone(), name, Some(opened))
                 .await
                 .map_err(Some)
@@ -1334,6 +1353,15 @@ fn check_destination(path: &Path, opened: &same_file::Handle) -> Result<(), Prot
     Ok(())
 }
 
+fn pending_marker(path: &Path, record: &Unfinished) -> bool {
+    record.checked_out
+        && !record.owner.is_empty()
+        && !path.join(".git").is_symlink()
+        && !path.join(".git/config").is_symlink()
+        && crate::worktrees::git::read_config(&path.join(".git/config"))
+            .is_some_and(|bytes| marker(&bytes) == Some(record.owner.as_bytes()))
+}
+
 async fn finish_checkout(
     path: &Path,
     opened: &same_file::Handle,
@@ -1342,12 +1370,23 @@ async fn finish_checkout(
     check_destination(path, opened)?;
     let result = git(
         path,
-        &["config", "--local", "--unset", "rein.incomplete", owner],
+        &[
+            "config",
+            "--local",
+            "--unset",
+            "rein.incomplete",
+            &format!("^{owner}$"),
+        ],
         Duration::from_secs(10),
     )
     .await;
     check_destination(path, opened)?;
-    result
+    result.map_err(|mut error| {
+        error.hint = Some(
+            "The checkout finished. Open the folder again to retry clearing its marker.".into(),
+        );
+        error
+    })
 }
 
 fn incomplete_checkout(path: &Path) -> ProtoError {
@@ -1442,6 +1481,7 @@ fn discard_partial(record: &Unfinished) -> bool {
     let path = &record.path;
     let git = path.join(".git");
     if check_effect().is_err()
+        || record.checked_out
         || record.owner.is_empty()
         || canonical(path).ok().as_ref() != Some(path)
         || !holds_only_git(path)
@@ -1560,7 +1600,9 @@ async fn occupant(path: &Path, url: &str, record: Option<&Unfinished>) -> Occupa
         Ok(origin) if same_repository(origin.trim(), url) => {}
         _ => return Occupant::Other,
     }
-    if refuse_incomplete(path, record).is_err() {
+    if refuse_incomplete(path, record).is_err()
+        && !record.is_some_and(|record| pending_marker(path, record))
+    {
         return Occupant::Partial;
     }
     // A clone killed part-way (the daemon quit or crashed) leaves `.git` with
@@ -1961,6 +2003,7 @@ mod tests {
         std::fs::write(&config, "[rein]\n incomplete = mine\n").unwrap();
         assert_eq!(open().await.unwrap_err().code, ProtoErrorCode::Conflict);
         assert!(!discard_partial(&Unfinished {
+            checked_out: false,
             path: path.clone(),
             owner: "mine".into(),
             fresh: true
@@ -2628,6 +2671,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opening_a_finished_clone_retries_only_its_own_marker_after_restart() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = canonical(home.path()).unwrap().join("api");
+        if !origin_repo(&path) {
+            return;
+        }
+        let owner = "cln_done";
+        let mark = |value| {
+            std::process::Command::new("git")
+                .args(["config", "rein.incomplete", value])
+                .current_dir(&path)
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(mark(owner));
+        let projects = service(data.path(), home.path());
+        projects.note_checkout(Unfinished {
+            checked_out: false,
+            path: path.clone(),
+            owner: owner.into(),
+            fresh: true,
+        });
+        let open = || ProjectSource::Existing {
+            path: path.display().to_string(),
+        };
+        let lock = path.join(".git/config.lock");
+        std::fs::write(&lock, b"").unwrap();
+        assert!(projects.add(open(), None).await.is_err());
+        std::fs::remove_file(lock).unwrap();
+        drop(projects);
+        let reopened = service(data.path(), home.path());
+        assert!(mark("cln_other"));
+        assert!(reopened.add(open(), None).await.is_err());
+        assert!(mark(owner));
+        reopened.add(open(), None).await.unwrap();
+        assert!(reopened.unfinished_at(&path).is_none());
+        assert!(refuse_incomplete(&path, None).is_ok());
+    }
+
+    #[tokio::test]
     async fn retry_never_discards_local_history_in_a_marked_checkout_without_files() {
         let data = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -2652,6 +2737,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.join(".git/logs"));
         let projects = Arc::new(service(data.path(), home.path()));
         let record = Unfinished {
+            checked_out: false,
             path: path.clone(),
             owner: "cln_fixture".into(),
             fresh: true,
@@ -2682,6 +2768,7 @@ mod tests {
         half_clone(&partial, &url);
         // The daemon that started it recorded it, then was killed.
         service(data.path(), home.path()).note_unfinished(Unfinished {
+            checked_out: false,
             owner: "cln_fixture".into(),
             path: partial.clone(),
             fresh: true,
@@ -2749,6 +2836,7 @@ mod tests {
         half_clone(&partial, &url);
         std::fs::write(partial.join("notes.md"), "mine").unwrap();
         service(data.path(), home.path()).note_unfinished(Unfinished {
+            checked_out: false,
             owner: "cln_fixture".into(),
             path: partial.clone(),
             fresh: true,
@@ -2778,6 +2866,7 @@ mod tests {
         let first = service(data.path(), home.path());
         for path in [kept.clone(), home.path().join("rein/gone")] {
             first.note_unfinished(Unfinished {
+                checked_out: false,
                 path,
                 fresh: true,
                 owner: "cln_fixture".into(),
@@ -2804,6 +2893,7 @@ mod tests {
         assert_eq!(
             *lock(&reopened.unfinished),
             vec![Unfinished {
+                checked_out: false,
                 owner: "cln_fixture".into(),
                 path: kept.clone(),
                 fresh: true
@@ -2832,6 +2922,7 @@ mod tests {
         half_clone(&partial, url);
         let projects = service(data.path(), home.path());
         let leftover = Unfinished {
+            checked_out: false,
             owner: "cln_fixture".into(),
             path: partial.clone(),
             fresh: true,
@@ -2978,6 +3069,7 @@ mod tests {
         let path = canonical(home.path()).unwrap().join("target");
         std::fs::create_dir_all(path.join(".git")).unwrap();
         let record = Unfinished {
+            checked_out: false,
             path: path.clone(),
             fresh: true,
             owner: "cln_a".into(),
